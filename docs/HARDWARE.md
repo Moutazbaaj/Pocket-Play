@@ -99,7 +99,9 @@ Pocket Play supports one Bluetooth LE HID gamepad at a time, including Xbox Wire
 
 ### Troubleshoot Bluetooth startup
 
-At 115200 baud, check the boot log for 8 MiB PSRAM, the Bluetooth free/largest internal heap values, and `Bluetooth: startup complete`. The radio needs at least 64 KiB free internal heap and a 40 KiB largest block. An interrupted Bluetooth startup triggers one retry on the next boot. If the retry fails, choose **Enable on Restart** and **Restart Console** to schedule another attempt. Hold the physical **Start + Select** buttons during reset to disable Bluetooth. If the failure happens on wake, save and quit the game before retrying. Include the startup log when reporting the issue. [Bluetooth startup code](../BluetoothControls.cpp)
+A Wi-Fi transfer boot leaves Bluetooth idle. To switch back, wait for the upload to finish, then use **Enable on Restart** and **Restart Console** in Bluetooth settings. The bond is retained.
+
+At 115200 baud, check the boot log for 8 MiB PSRAM, the Bluetooth free/largest internal heap values, and `Bluetooth: startup complete`. The radio needs at least 64 KiB free internal heap and a 40 KiB largest block. An interrupted Bluetooth startup triggers one retry on the next boot. If the retry is interrupted, the console boots with Bluetooth disabled and shows **Failed**. Choose **Enable on Restart** and **Restart Console** to schedule another attempt. Hold the physical **Start + Select** buttons during reset to disable Bluetooth. If the failure happens on wake, save and quit the game before retrying. Include the startup log when reporting the issue. [Bluetooth startup code](../BluetoothControls.cpp)
 
 The Arduino-ESP32 3.3.2 reference build gives the Bluetooth core’s IPC task a 3 KiB stack to cover the driver’s interrupt allocation during radio startup. [IPC source and trace details](../src/esp32_ipc/README.md)
 

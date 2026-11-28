@@ -1,6 +1,7 @@
 #include "WifiTransfer.h"
 #include "AppPackage.h"
 #include "FirmwareUpdate.h"
+#include "NotificationQueue.h"
 #include "WifiTransferPage.h"
 
 #include <Arduino.h>
@@ -28,7 +29,8 @@ constexpr char kTemporaryFile[] = "/sd/.pocketplay-upload.tmp";
 constexpr char kTemporarySdPath[] = "/.pocketplay-upload.tmp";
 constexpr uint32_t kIdleMs = 10 * 60 * 1000;
 constexpr uint32_t kReceiveIdleMs = 8000;
-constexpr size_t kMaxFileName = 238;  // Leave room for save and profile suffixes.
+constexpr uint32_t kApprovalMs = 30000;
+constexpr size_t kMaxFileName = sizeof(WifiTransfer::UploadStatus::name) - 1;  // Leave room for save and profile suffixes.
 constexpr size_t kChunkBytes = 4096;
 
 struct NetworkCredentials {
@@ -41,15 +43,92 @@ Preferences *store = nullptr;
 bool networkSaved = false;
 bool nextBoot = false;
 bool sdAvailable = false;
-bool firmwareReady = false;
 httpd_handle_t server = nullptr;
 WifiTransfer::ResolveDestination resolveDestination = nullptr;
 char sessionToken[33]{};
-enum class SessionState : uint8_t { Idle, Transfer, Closing };
+enum class SessionState : uint8_t { Idle, Transfer, LocalUpdate, Closing };
 std::atomic<SessionState> sessionState{SessionState::Closing};
 std::atomic<uint32_t> lastActivity{0};
 std::atomic<uint32_t> restartAt{0};
 std::atomic<int> firmwareInstallPercent{-1};
+using WifiTransfer::FirmwareState;
+using WifiTransfer::UploadPhase;
+// Keep the request ID and decision in one atomic so a stale Yes cannot approve
+// another upload after the original request has timed out.
+constexpr uint32_t kFirmwareStateMask = 0xFF;
+std::atomic<uint32_t> firmwareDecision{0};
+
+uint32_t firmwareStateValue(uint32_t id, FirmwareState state) {
+  return id | uint32_t(state);
+}
+
+FirmwareState firmwareState() {
+  return FirmwareState(firmwareDecision.load() & kFirmwareStateMask);
+}
+
+void setFirmwareState(uint32_t id, FirmwareState state) {
+  firmwareDecision.store(firmwareStateValue(id, state));
+}
+portMUX_TYPE statusLock = portMUX_INITIALIZER_UNLOCKED;
+using WifiTransfer::HotspotEvent;
+NotificationQueue<HotspotEvent> hotspotEvents;
+bool trackingClients = false;
+bool hotspotHasClient = false;
+wifi_event_id_t joinedListener = 0;
+wifi_event_id_t leftListener = 0;
+
+void onHotspotClient(arduino_event_id_t id) {
+  const bool joined = id == ARDUINO_EVENT_WIFI_AP_STACONNECTED;
+  portENTER_CRITICAL(&statusLock);
+  if (trackingClients && hotspotHasClient != joined) {
+    hotspotHasClient = joined;
+    hotspotEvents.push(joined ? HotspotEvent::ClientConnected : HotspotEvent::ClientDisconnected);
+  }
+  portEXIT_CRITICAL(&statusLock);
+}
+
+void stopTrackingClients() {
+  portENTER_CRITICAL(&statusLock);
+  trackingClients = false;
+  portEXIT_CRITICAL(&statusLock);
+  if (joinedListener) WiFi.removeEvent(joinedListener);
+  if (leftListener) WiFi.removeEvent(leftListener);
+  joinedListener = leftListener = 0;
+}
+
+WifiTransfer::UploadStatus currentUpload;
+char currentFirmware[kMaxFileName + 1]{};
+FirmwareUpdate::ImageInfo currentFirmwareInfo;
+
+class UploadProgress {
+ public:
+  UploadProgress(const char *name, size_t total) {
+    portENTER_CRITICAL(&statusLock);
+    strcpy(currentUpload.name, name);
+    currentUpload.written = 0;
+    currentUpload.total = total;
+    currentUpload.startedAt = millis();
+    currentUpload.phase = UploadPhase::Receiving;
+    ++currentUpload.revision;
+    portEXIT_CRITICAL(&statusLock);
+  }
+
+  ~UploadProgress() {
+    portENTER_CRITICAL(&statusLock);
+    currentUpload.finishedAt = millis();
+    currentUpload.phase = saved ? UploadPhase::Complete : UploadPhase::Failed;
+    ++currentUpload.revision;
+    portEXIT_CRITICAL(&statusLock);
+  }
+
+  void advance(size_t written) {
+    portENTER_CRITICAL(&statusLock);
+    currentUpload.written = written;
+    portEXIT_CRITICAL(&statusLock);
+  }
+
+  bool saved = false;
+};
 // The HTTP server handles one request at a time.
 std::unique_ptr<uint8_t[]> uploadBuffer;
 
@@ -131,7 +210,7 @@ esp_err_t session(httpd_req_t *request) {
   lastActivity.store(millis());
   httpd_resp_set_hdr(request, "X-Pocket-SD", sdAvailable ? "ready" : "missing");
   httpd_resp_set_hdr(request, "X-Pocket-OTA", !FirmwareUpdate::capacity() ? "unavailable"
-                                        : firmwareReady ? "staged" : "ready");
+                                        : firmwareState() == FirmwareState::Ready ? "staged" : "ready");
   return reply(request, "200 OK", sessionToken);
 }
 
@@ -187,6 +266,35 @@ bool receiveChunk(void *context, uint8_t *buffer, size_t remaining) {
 }
 
 enum class UploadKind { File, App, AppPackage };
+enum class PublishResult { Pending, Saved, Invalid, Exists, Error };
+
+struct PendingUpload {
+  const char *name;
+  const char *output;
+  UploadKind kind;
+  std::atomic<PublishResult> result{PublishResult::Pending};
+};
+
+std::atomic<PendingUpload *> pendingUpload{nullptr};
+
+// Publish final paths on the launcher thread, where local app installs and ROM
+// renames run. The HTTP handler keeps this job alive until publication completes.
+PublishResult publishUpload(const PendingUpload &upload) {
+  struct stat existing;
+  if (stat(upload.output, &existing) == 0) return PublishResult::Exists;
+  if (errno != ENOENT) return PublishResult::Error;
+  if (upload.kind != UploadKind::App) {
+    return rename(kTemporaryFile, upload.output) == 0 ? PublishResult::Saved : PublishResult::Error;
+  }
+  using Result = AppPackage::Result;
+  switch (AppPackage::install(kTemporarySdPath, upload.name)) {
+    case Result::Installed: return PublishResult::Saved;
+    case Result::Invalid: return PublishResult::Invalid;
+    case Result::Exists: return PublishResult::Exists;
+    case Result::StorageError: return PublishResult::Error;
+  }
+  return PublishResult::Error;
+}
 
 esp_err_t receiveUpload(httpd_req_t *request, UploadKind kind) {
   if (!authorized(request)) return reject(request, "403 Forbidden", "Reload the transfer page.");
@@ -218,6 +326,7 @@ esp_err_t receiveUpload(httpd_req_t *request, UploadKind kind) {
   const int file = open(kTemporaryFile, O_WRONLY | O_CREAT | O_TRUNC, 0600);
   if (file < 0) return reject(request, "500 Internal Server Error", "Could not create the file on microSD.");
   const size_t total = request->content_len;
+  UploadProgress progress(name, total);
   size_t written = 0;
   uint32_t reportedAt = millis();
   bool writeFailed = false;
@@ -230,6 +339,7 @@ esp_err_t receiveUpload(httpd_req_t *request, UploadKind kind) {
       break;
     }
     written += count;
+    progress.advance(written);
     if (millis() - reportedAt >= 2000) {
       Serial.printf("Wi-Fi upload: %u/%u bytes written\n", unsigned(written), unsigned(total));
       reportedAt = millis();
@@ -245,18 +355,7 @@ esp_err_t receiveUpload(httpd_req_t *request, UploadKind kind) {
     unlink(kTemporaryFile);
     return reject(request, "422 Unprocessable Content", "Invalid Pocket Play app or SDK version.");
   }
-  if (ready && kind == UploadKind::App) {
-    const auto result = AppPackage::install(kTemporarySdPath, name);
-    unlink(kTemporaryFile);
-    using Result = AppPackage::Result;
-    switch (result) {
-      case Result::Installed: return reply(request, "201 Created", output + 3);
-      case Result::Invalid: return reject(request, "422 Unprocessable Content", "Invalid Pocket Play app or SDK version.");
-      case Result::Exists: return reject(request, "409 Conflict", "An app with this ID is already installed.");
-      case Result::StorageError: return reject(request, "500 Internal Server Error", "Could not install the app on microSD.");
-    }
-  }
-  if (!ready || rename(kTemporaryFile, output) != 0) {
+  if (!ready) {
     unlink(kTemporaryFile);
     if (!complete && !writeFailed) {
       Serial.printf("Wi-Fi upload: interrupted at %u/%u bytes\n", unsigned(written), unsigned(total));
@@ -265,8 +364,23 @@ esp_err_t receiveUpload(httpd_req_t *request, UploadKind kind) {
     Serial.printf("Wi-Fi upload: SD save failed at %u/%u bytes\n", unsigned(written), unsigned(total));
     return reject(request, "500 Internal Server Error", "Could not save the file. Check the SD card and free space.");
   }
-  Serial.printf("Wi-Fi upload: saved %u bytes\n", unsigned(written));
-  return reply(request, "201 Created", output + 3);
+  PendingUpload job{name, output, kind};
+  pendingUpload.store(&job);
+  while (job.result.load() == PublishResult::Pending) vTaskDelay(1);
+  const auto result = job.result.load();
+  if (result != PublishResult::Saved || kind == UploadKind::App) unlink(kTemporaryFile);
+  switch (result) {
+    case PublishResult::Saved:
+      progress.saved = true;
+      Serial.printf("Wi-Fi upload: saved %u bytes\n", unsigned(written));
+      return reply(request, "201 Created", output + 3);
+    case PublishResult::Invalid:
+      return reject(request, "422 Unprocessable Content", "Invalid Pocket Play app or SDK version.");
+    case PublishResult::Exists:
+      return reject(request, "409 Conflict", "That file or app already exists.");
+    default:
+      return reject(request, "500 Internal Server Error", "Could not save the file. Check the SD card and free space.");
+  }
 }
 
 esp_err_t upload(httpd_req_t *request) { return receiveUpload(request, UploadKind::File); }
@@ -281,23 +395,54 @@ bool receiveFirmware(void *context, uint8_t *buffer, size_t remaining) {
 
 esp_err_t firmware(httpd_req_t *request) {
   if (!authorized(request)) return reject(request, "403 Forbidden", "Reload the transfer page.");
-  if (firmwareReady) return reject(request, "409 Conflict", "An update is ready. Restart Pocket Play.");
+  if (firmwareState() == FirmwareState::Ready) return reject(request, "409 Conflict", "An update is ready. Restart Pocket Play.");
   char name[kMaxFileName + 1];
   if (!readFileName(request, name) || !FirmwareUpdate::supportedName(name)) {
     return reject(request, "415 Unsupported Media Type", "Choose the Pocket Play app image ending in .ino.bin.");
   }
   const ActiveTransfer transfer;
   if (!transfer) return reject(request, "409 Conflict", "Transfer mode is closing.");
-  lastActivity.store(millis());
+  FirmwareUpdate::ImagePreview preview;
   using Result = FirmwareUpdate::Result;
+  const auto inspected = FirmwareUpdate::previewImage(request->content_len, receiveChunk, request, preview);
+  switch (inspected) {
+    case Result::Ready: break;
+    case Result::Unavailable:
+      return reject(request, "409 Conflict", "This installation has no compatible update slot. Update over USB.");
+    case Result::TooLarge:
+      return reject(request, "413 Content Too Large", "Firmware exceeds the 3 MiB app slot.");
+    case Result::Interrupted:
+      return reject(request, "408 Request Timeout", "Firmware header transfer interrupted.");
+    default:
+      return reject(request, "422 Unprocessable Content", "The firmware is invalid or for different Pocket Play wiring.");
+  }
+  portENTER_CRITICAL(&statusLock);
+  strcpy(currentFirmware, name);
+  currentFirmwareInfo = preview.info;
+  portEXIT_CRITICAL(&statusLock);
   firmwareInstallPercent.store(0);
-  const auto result = FirmwareUpdate::install(request->content_len, uploadBuffer.get(), kChunkBytes,
+  const uint32_t requestedAt = millis();
+  const uint32_t id = (firmwareDecision.load() & ~kFirmwareStateMask) + kFirmwareStateMask + 1;
+  setFirmwareState(id, FirmwareState::AwaitingApproval);
+  while (firmwareState() == FirmwareState::AwaitingApproval) {
+    if (millis() - requestedAt >= kApprovalMs) {
+      auto expected = firmwareStateValue(id, FirmwareState::AwaitingApproval);
+      if (firmwareDecision.compare_exchange_strong(expected, firmwareStateValue(id, FirmwareState::Idle))) {
+        return reject(request, "408 Request Timeout", "Confirm the update on Pocket Play within 30 seconds.");
+      }
+    }
+    vTaskDelay(1);
+  }
+  if (firmwareState() != FirmwareState::Installing) {
+    setFirmwareState(id, FirmwareState::Idle);
+    return reject(request, "409 Conflict", "Update declined or Pocket Play is busy. Try again from a menu.");
+  }
+  const auto result = FirmwareUpdate::install(preview, uploadBuffer.get(), kChunkBytes,
                                                receiveFirmware, request,
                                                [](int percent) { firmwareInstallPercent.store(percent); });
-  if (result != Result::Ready) firmwareInstallPercent.store(-1);
+  setFirmwareState(id, result == Result::Ready ? FirmwareState::Ready : FirmwareState::Idle);
   switch (result) {
     case Result::Ready:
-      firmwareReady = true;
       lastActivity.store(millis());
       return reply(request, "201 Created", "Firmware ready. Restart console to apply it.");
     case Result::Unavailable:
@@ -317,6 +462,10 @@ esp_err_t firmware(httpd_req_t *request) {
 esp_err_t restart(httpd_req_t *request) {
   if (!authorized(request)) return reject(request, "403 Forbidden", "Reload the transfer page.");
   if (request->content_len) return reject(request, "400 Bad Request", "No request body expected.");
+  const ActiveTransfer transfer;
+  if (!transfer || firmwareState() != FirmwareState::Ready) {
+    return reject(request, "409 Conflict", "Restart is available here after a firmware install.");
+  }
   const esp_err_t sent = reply(request, "200 OK", "Restarting Pocket Play. Wi-Fi will turn off.");
   restartAt.store((millis() + 500) | 1);
   return sent;
@@ -371,14 +520,23 @@ const char *WifiTransfer::savePassword(const char *password) {
 const char *WifiTransfer::begin(ResolveDestination resolve, bool cardReady) {
   resolveDestination = resolve;
   sdAvailable = cardReady;
-  firmwareReady = false;
-  sessionState.store(SessionState::Idle);
+  setFirmwareState(0, FirmwareState::Idle);
+  currentUpload = {};
+  sessionState.store(SessionState::Closing);
   restartAt.store(0);
   firmwareInstallPercent.store(-1);
   if (sdAvailable) unlink(kTemporaryFile);  // Reclaim a partial upload left by a previous power loss.
   WiFi.persistent(false);
+  portENTER_CRITICAL(&statusLock);
+  hotspotEvents.clear();
+  hotspotHasClient = false;
+  trackingClients = true;
+  portEXIT_CRITICAL(&statusLock);
+  joinedListener = WiFi.onEvent(onHotspotClient, ARDUINO_EVENT_WIFI_AP_STACONNECTED);
+  leftListener = WiFi.onEvent(onHotspotClient, ARDUINO_EVENT_WIFI_AP_STADISCONNECTED);
   if (!WiFi.softAP(network.name, network.password, 1, false, 1) ||
       !WiFi.softAPConfig(IPAddress(192, 168, 4, 1), IPAddress(192, 168, 4, 1), IPAddress(255, 255, 255, 0))) {
+    stopTrackingClients();
     WiFi.mode(WIFI_OFF);
     return "Could not start Wi-Fi.";
   }
@@ -417,6 +575,7 @@ const char *WifiTransfer::begin(ResolveDestination resolve, bool cardReady) {
     }
   }
   lastActivity.store(millis());
+  sessionState.store(SessionState::Idle);
   return nullptr;
 }
 
@@ -425,19 +584,97 @@ const char *WifiTransfer::password() { return network.password; }
 const char *WifiTransfer::address() { return kAddress; }
 int WifiTransfer::firmwareProgress() { return firmwareInstallPercent.load(); }
 
-bool WifiTransfer::requestExit(bool buttonPressed) {
+bool WifiTransfer::active() { return server != nullptr; }
+bool WifiTransfer::transferring() { return sessionState.load() == SessionState::Transfer; }
+bool WifiTransfer::clientConnected() { return active() && WiFi.softAPgetStationNum() > 0; }
+
+WifiTransfer::HotspotEvent WifiTransfer::takeHotspotEvent() {
+  portENTER_CRITICAL(&statusLock);
+  const auto event = hotspotEvents.pop();
+  portEXIT_CRITICAL(&statusLock);
+  return event;
+}
+
+WifiTransfer::UploadStatus WifiTransfer::uploadStatus() {
+  portENTER_CRITICAL(&statusLock);
+  const auto snapshot = currentUpload;
+  portEXIT_CRITICAL(&statusLock);
+  return snapshot;
+}
+
+void WifiTransfer::serviceUploads() {
+  if (auto *upload = pendingUpload.exchange(nullptr)) {
+    const auto result = publishUpload(*upload);
+    upload->result.store(result);
+  }
+}
+
+WifiTransfer::FirmwareRequest WifiTransfer::firmwareRequest() {
+  const uint32_t decision = firmwareDecision.load();
+  return {decision & ~kFirmwareStateMask, FirmwareState(decision & kFirmwareStateMask)};
+}
+
+bool WifiTransfer::firmwareDetails(FirmwareRequest request, char *name, size_t size,
+                                   FirmwareUpdate::ImageInfo &info) {
+  portENTER_CRITICAL(&statusLock);
+  const bool current = firmwareDecision.load() == firmwareStateValue(request.id, FirmwareState::AwaitingApproval);
+  if (current) {
+    strlcpy(name, currentFirmware, size);
+    info = currentFirmwareInfo;
+  }
+  portEXIT_CRITICAL(&statusLock);
+  return current;
+}
+
+bool WifiTransfer::answerFirmwareUpdate(FirmwareRequest request, bool approve) {
+  auto expected = firmwareStateValue(request.id, FirmwareState::AwaitingApproval);
+  const auto decision = approve ? FirmwareState::Installing : FirmwareState::Declined;
+  return firmwareDecision.compare_exchange_strong(expected, firmwareStateValue(request.id, decision));
+}
+
+// SD and HTTP firmware installs share the inactive OTA partition.
+bool WifiTransfer::reserveLocalUpdate() {
+  if (!active()) return true;
+  auto expected = SessionState::Idle;
+  if (!sessionState.compare_exchange_strong(expected, SessionState::LocalUpdate)) return false;
+  if (firmwareState() != FirmwareState::Ready && !restartAt.load()) return true;
+  releaseLocalUpdate();
+  return false;
+}
+
+void WifiTransfer::releaseLocalUpdate() {
+  auto expected = SessionState::LocalUpdate;
+  sessionState.compare_exchange_strong(expected, SessionState::Idle);
+}
+
+bool WifiTransfer::claimConsoleRestart() {
+  if (!active()) return true;
+  auto expected = SessionState::Idle;
+  return sessionState.compare_exchange_strong(expected, SessionState::Closing);
+}
+
+WifiTransfer::Exit WifiTransfer::pollExit() {
+  if (!active()) return Exit::None;
   const uint32_t now = millis();
   const uint32_t afterReply = restartAt.load();
-  const bool browserRestart = afterReply && int32_t(now - afterReply) >= 0;
-  if (!buttonPressed && !browserRestart && now - lastActivity.load() < kIdleMs) return false;
-  auto expected = SessionState::Idle;
-  if (!sessionState.compare_exchange_strong(expected, SessionState::Closing)) return false;
-  Serial.printf("Wi-Fi: exiting transfer mode (%s)\n",
-                browserRestart ? "browser restart" : buttonPressed ? "console controls" : "idle timeout");
+  if (afterReply) {
+    return int32_t(now - afterReply) >= 0 && claimConsoleRestart() ? Exit::Restart : Exit::None;
+  }
+  if (now - lastActivity.load() >= kIdleMs && stopIfIdle()) return Exit::Stop;
+  return Exit::None;
+}
+
+bool WifiTransfer::stopIfIdle() {
+  if (!active() || !reserveLocalUpdate()) return false;
+  stop();
+  portENTER_CRITICAL(&statusLock);
+  hotspotEvents.push(HotspotEvent::TurnedOff);
+  portEXIT_CRITICAL(&statusLock);
   return true;
 }
 
 void WifiTransfer::stop() {
+  stopTrackingClients();
   sessionState.store(SessionState::Closing);
   if (server) {
     httpd_stop(server);

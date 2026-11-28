@@ -10,11 +10,12 @@
 
 namespace {
 constexpr char suffix[] = ".ppapp";
-constexpr char magic[] = "-- PocketPlay SDK 1";
+constexpr char legacyMagic[] = "-- PocketPlay SDK 1";
+constexpr char currentMagic[] = "-- PocketPlay SDK 2";
 constexpr char titlePrefix[] = "-- Title: ";
 constexpr char installTemp[] = "/sd/apps/.install.tmp";
 constexpr char saveDirectory[] = "/app-data";
-static_assert(AppSdk::version == 1);
+static_assert(AppSdk::version == 2);
 
 bool idChar(char c) {
   return (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9');
@@ -37,10 +38,16 @@ bool readLine(File &file, char *line, size_t capacity) {
 bool readHeader(File &file, AppPackage::Info &info) {
   if (!file || file.isDirectory() || file.size() > AppPackage::maxBytes) return false;
   char line[AppPackage::maxTitle + sizeof(titlePrefix) + 1];
-  if (!readLine(file, line, sizeof(line)) || strcmp(line, magic) != 0 ||
-      !readLine(file, line, sizeof(line)) || strncmp(line, titlePrefix, sizeof(titlePrefix) - 1) != 0) {
+  if (!readLine(file, line, sizeof(line))) return false;
+  if (!strcmp(line, legacyMagic)) {
+    if (file.size() > AppPackage::maxLegacyBytes) return false;
+    info.sdkVersion = 1;
+  } else if (!strcmp(line, currentMagic)) {
+    info.sdkVersion = AppSdk::version;
+  } else {
     return false;
   }
+  if (!readLine(file, line, sizeof(line)) || strncmp(line, titlePrefix, sizeof(titlePrefix) - 1) != 0) return false;
   const char *title = line + sizeof(titlePrefix) - 1;
   const size_t length = strlen(title);
   if (!length || length > AppPackage::maxTitle || file.position() >= file.size()) return false;
@@ -149,7 +156,7 @@ bool AppPackage::save(const char *id, const char *data, size_t length) {
   return true;
 }
 
-int AppPackage::load(const char *id, char *data) {
+int AppPackage::load(const char *id, char *data, size_t capacity) {
   char path[64];
   dataPath(path, sizeof(path), id, "sav");
   FILE *file = fopen(path, "rb");
@@ -158,7 +165,7 @@ int AppPackage::load(const char *id, char *data) {
     file = fopen(path, "rb");
   }
   if (!file) return -1;
-  const size_t length = fread(data, 1, maxSave, file);
+  const size_t length = fread(data, 1, capacity, file);
   const bool complete = fgetc(file) == EOF && !ferror(file);
   return fclose(file) == 0 && complete ? int(length) : -1;
 }

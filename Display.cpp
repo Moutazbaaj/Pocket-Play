@@ -1,5 +1,6 @@
 #include "Display.h"
 #include "Font8x8.h"
+#include "NotificationQueue.h"
 #include "Pins.h"
 #include "src/gpsp/GbaCore.h"
 #include <SPI.h>
@@ -37,6 +38,38 @@ SPIClass displaySpi(FSPI);
 uint32_t tftClockHz = kTftClockHz;
 alignas(4) uint16_t line[Screen::width];
 bool ready = false;
+
+constexpr int kNotificationWidth = Screen::width / 2;
+constexpr int kNotificationLeft = Screen::width - kNotificationWidth;
+constexpr int kNotificationTop = 5;
+constexpr int kNotificationHeight = 24;
+constexpr uint32_t kNotificationSlideMs = 192;
+constexpr uint32_t kNotificationHoldMs = 2600;
+constexpr uint32_t kNotificationStepMs = 16;
+constexpr uint32_t kNotificationScrollStepMs = 33;
+constexpr uint32_t kNotificationScrollDelayMs = 300;
+constexpr uint32_t kNotificationScrollMs = 1800;
+constexpr int kNotificationTextLeft = 10;
+constexpr int kNotificationTextRight = 4;
+constexpr int kNotificationTextWidth = kNotificationWidth - kNotificationTextLeft - kNotificationTextRight;
+
+// Cache just the panel area the banner can cover, since our TFT wiring is write-only.
+uint16_t *notificationBackground = nullptr;
+bool menuNotifications = true;
+int notificationDrawnX = Screen::width;
+bool notificationDirty = false;
+uint32_t notificationStartedAt = 0;
+struct Notification { char text[64]{}; };
+Notification currentNotification;
+NotificationQueue<Notification> pendingNotifications;
+int notificationTextOffset = 0;
+struct NotificationCapture {
+  int stride;
+  int y;
+  int left;
+  int offset;
+  int span;
+} notificationCapture{};
 
 enum class PanelPower { On, Asleep, WakeRequested, Waking };
 PanelPower panelPower = PanelPower::On;
@@ -145,6 +178,50 @@ void setWindow(int x, int y, int w, int h) {
   command(0x2C);
 }
 
+// Menu pixel transfers write complete rows. Track their intersection with the banner area.
+void setMenuWindow(int x, int y, int w, int h) {
+  notificationCapture = {};
+  const int left = std::max(x, kNotificationLeft);
+  const int right = std::min(x + w, Screen::width);
+  if (menuNotifications && notificationBackground && right > left &&
+      y < kNotificationTop + kNotificationHeight && y + h > kNotificationTop) {
+    notificationCapture = {w, y, left, left - x, right - left};
+  }
+  setWindow(x, y, w, h);
+}
+
+void writeMenuPixels(const uint16_t *pixels, int count) {
+  auto &capture = notificationCapture;
+  if (capture.stride && capture.y < kNotificationTop + kNotificationHeight) {
+    const int rows = count / capture.stride;
+    const int first = std::max(0, kNotificationTop - capture.y);
+    const int last = std::min(rows, kNotificationTop + kNotificationHeight - capture.y);
+    for (int row = first; row < last; ++row) {
+      auto *destination = notificationBackground +
+                          (capture.y + row - kNotificationTop) * kNotificationWidth +
+                          capture.left - kNotificationLeft;
+      memcpy(destination, pixels + row * capture.stride + capture.offset, capture.span * sizeof(*pixels));
+    }
+    if (first < last && capture.left + capture.span > notificationDrawnX) notificationDirty = true;
+    capture.y += rows;
+  }
+  displaySpi.writePixels(pixels, count * sizeof(*pixels));
+}
+
+// Restore the uncovered strip without feeding the banner's own writes into the cache.
+void restoreNotificationBackground(int left, int right) {
+  const int w = right - left;
+  beginWrite();
+  setWindow(left, kNotificationTop, w, kNotificationHeight);
+  const auto *row = notificationBackground + left - kNotificationLeft;
+  for (int y = 0; y < kNotificationHeight; ++y, row += kNotificationWidth) {
+    // Arduino SPI reads packed words. Use the aligned scanline for a partial row.
+    memcpy(line, row, w * sizeof(*line));
+    displaySpi.writePixels(line, w * sizeof(*line));
+  }
+  endWrite();
+}
+
 // Expand a 240-pixel GBA row to 320 pixels while preparing the display byte order.
 void scaleGbaRow(const uint16_t *source, uint16_t *dest) {
   // Nearest-neighbor 240 to 320: three RGB565 pixels become four.
@@ -240,6 +317,14 @@ bool Screen::begin() {
   endWrite();
 
   panelPower = PanelPower::On;
+  if (!notificationBackground) {
+    notificationBackground = static_cast<uint16_t *>(
+        heap_caps_malloc(kNotificationWidth * kNotificationHeight * sizeof(*notificationBackground),
+                         MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
+  }
+  notificationDrawnX = width;
+  currentNotification = {};
+  pendingNotifications.clear();
   fill(0, 0, width, height, black);
   if (kTftBacklight >= 0) {
     driveBacklight(backlightPercent);
@@ -355,9 +440,9 @@ void Screen::fill(int x, int y, int w, int h, uint16_t color) {
   }
   std::fill_n(line, w, color);
   beginWrite();
-  setWindow(x, y, w, h);
+  setMenuWindow(x, y, w, h);
   for (int row = 0; row < h; ++row) {
-    displaySpi.writePixels(line, w * sizeof(*line));
+    writeMenuPixels(line, w);
   }
   endWrite();
 }
@@ -372,7 +457,7 @@ void Screen::text(int x, int y, const char *value, uint16_t fg, uint16_t bg, int
 
   const int w = count * 8 * scale;
   beginWrite();
-  setWindow(x, y, w, 8 * scale);
+  setMenuWindow(x, y, w, 8 * scale);
   for (int row = 0; row < 8; ++row) {
     int offset = 0;
     for (int i = 0; i < count; ++i) {
@@ -385,7 +470,7 @@ void Screen::text(int x, int y, const char *value, uint16_t fg, uint16_t bg, int
       }
     }
     for (int repeat = 0; repeat < scale; ++repeat) {
-      displaySpi.writePixels(line, w * sizeof(*line));
+      writeMenuPixels(line, w);
     }
   }
   endWrite();
@@ -494,6 +579,101 @@ constexpr uint8_t kCompactFont[][kCompactGlyphHeight] = {
 static_assert(std::size(kCompactFont) == '~' - ' ' + 1);
 }
 
+namespace {
+void drawNotification(int left, int offset) {
+  const int w = Screen::width - left;
+  constexpr int textY = (kNotificationHeight - kCompactGlyphHeight) / 2;
+  constexpr int advance = Screen::compactTextAdvance;
+  const char *text = currentNotification.text;
+  const int textLength = strlen(text);
+  beginWrite();
+  setWindow(left, kNotificationTop, w, kNotificationHeight);
+  for (int y = 0; y < kNotificationHeight; ++y) {
+    const uint16_t bg = y == kNotificationHeight - 1 ? Screen::theme.highlight : Screen::theme.panel;
+    std::fill_n(line, w, bg);
+    std::fill_n(line, std::min(3, w), Screen::theme.accent);
+    const int glyphRow = y - textY;
+    if (glyphRow >= 0 && glyphRow < kCompactGlyphHeight) {
+      for (int x = kNotificationTextLeft; x < w - kNotificationTextRight; ++x) {
+        const int source = x - kNotificationTextLeft + offset;
+        const int index = source / advance;
+        const int bit = source % advance;
+        if (index >= textLength) break;
+        if (bit >= 5) continue;
+        const unsigned c = static_cast<unsigned char>(text[index]);
+        const uint8_t bits = kCompactFont[c >= ' ' && c <= '~' ? c - ' ' : '?' - ' '][glyphRow];
+        if (bits & (0x10u >> bit)) line[x] = Screen::theme.text;
+      }
+    }
+    displaySpi.writePixels(line, w * sizeof(*line));
+  }
+  endWrite();
+}
+}
+
+void Screen::dismissNotification() {
+  if (menuNotifications && ready && panelPower == PanelPower::On && notificationDrawnX < width) {
+    restoreNotificationBackground(notificationDrawnX, width);
+  }
+  notificationDrawnX = width;
+  currentNotification = {};
+  pendingNotifications.clear();
+}
+
+void Screen::setMenuNotifications(bool enabled) {
+  if (!enabled) dismissNotification();
+  menuNotifications = enabled;
+}
+
+void Screen::postNotification(const char *message) {
+  if (!menuNotifications || !notificationBackground || !ready || panelPower != PanelPower::On) return;
+  Notification notice;
+  snprintf(notice.text, sizeof(notice.text), "%s", message);
+  if (notice.text[0]) pendingNotifications.push(notice);
+}
+
+void Screen::serviceNotifications(uint32_t now) {
+  if (!menuNotifications || !notificationBackground || !ready || panelPower != PanelPower::On) return;
+  if (!currentNotification.text[0]) {
+    currentNotification = pendingNotifications.pop();
+    if (!currentNotification.text[0]) return;
+    notificationStartedAt = now;
+    notificationTextOffset = 0;
+    notificationDirty = true;
+  }
+
+  const uint32_t age = now - notificationStartedAt;
+  const uint32_t step = age / kNotificationStepMs * kNotificationStepMs;
+  constexpr uint32_t slideOutAt = kNotificationSlideMs + kNotificationHoldMs;
+  constexpr uint32_t endAt = slideOutAt + kNotificationSlideMs;
+  int left = kNotificationLeft;
+  if (age < kNotificationSlideMs) {
+    left = width - int(step * kNotificationWidth / kNotificationSlideMs);
+  } else if (age >= endAt) {
+    left = width;
+  } else if (age >= slideOutAt) {
+    const uint32_t outStep = (age - slideOutAt) / kNotificationStepMs * kNotificationStepMs;
+    left += int(outStep * kNotificationWidth / kNotificationSlideMs);
+  }
+
+  constexpr uint32_t scrollStartsAt = kNotificationSlideMs + kNotificationScrollDelayMs;
+  const int textWidth = int(strlen(currentNotification.text)) * compactTextAdvance - 1;
+  const int overflow = std::max(0, textWidth - kNotificationTextWidth);
+  uint32_t elapsedScroll = age > scrollStartsAt ? age - scrollStartsAt : 0;
+  if (elapsedScroll < kNotificationScrollMs) {
+    elapsedScroll -= elapsedScroll % kNotificationScrollStepMs;
+  }
+  const int offset = overflow * std::min(elapsedScroll, kNotificationScrollMs) / kNotificationScrollMs;
+  if (left > notificationDrawnX) restoreNotificationBackground(notificationDrawnX, left);
+  if (left < width && (left != notificationDrawnX || notificationDirty || offset != notificationTextOffset)) {
+    drawNotification(left, offset);
+  }
+  notificationDrawnX = left;
+  notificationDirty = false;
+  notificationTextOffset = offset;
+  if (age >= endAt) currentNotification = {};
+}
+
 // Center a compact label using the same glyph renderer as the scrolling text.
 void Screen::compactLabel(int centerX, int y, const char *value, uint16_t fg, uint16_t bg) {
   const int w = int(strlen(value)) * compactTextAdvance - 1;
@@ -510,7 +690,7 @@ void Screen::marqueeText(int x, int y, int w, const char *value, int offset,
   const int textWidth = int(strlen(value)) * advance;
   const int cycle = textWidth + marqueeGapPixels;
   beginWrite();
-  setWindow(x, y, w, glyphHeight);
+  setMenuWindow(x, y, w, glyphHeight);
   for (int row = 0; row < glyphHeight; ++row) {
     int source = offset % cycle;
     int col = 0;
@@ -529,7 +709,7 @@ void Screen::marqueeText(int x, int y, int w, const char *value, int offset,
       source += count;
       if (source == cycle) source = 0;
     }
-    displaySpi.writePixels(line, w * sizeof(*line));
+    writeMenuPixels(line, w);
   }
   endWrite();
 }
@@ -540,8 +720,8 @@ void Screen::drawRgb565(const uint16_t *pixels, int x, int y, int w, int h) {
       w > width - x || h > height - y) return;
 
   beginWrite();
-  setWindow(x, y, w, h);
-  displaySpi.writePixels(pixels, w * h * sizeof(*pixels));
+  setMenuWindow(x, y, w, h);
+  writeMenuPixels(pixels, w * h);
   endWrite();
 }
 

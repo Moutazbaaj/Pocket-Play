@@ -1,4 +1,5 @@
 #include "BluetoothControls.h"
+#include "NotificationQueue.h"
 
 #include <Arduino.h>
 #include <Preferences.h>
@@ -77,6 +78,8 @@ struct SavedController { ble_addr_t address; char name[25]; };
 SavedController lastController{};
 portMUX_TYPE uiLock = portMUX_INITIALIZER_UNLOCKED;
 Snapshot ui;
+bool controllerConnected = false;  // Protected by uiLock.
+NotificationQueue<ConnectionNotice> connectionNotices;
 std::array<ble_addr_t, maxDevices> candidates;
 Request pending;
 ControllerButtons buttons;
@@ -149,6 +152,20 @@ void matchSavedController(const ble_gap_disc_desc &peer) {
   request.address = identity;
   memcpy(request.name, lastController.name, sizeof(request.name));
   connectController(request, true);
+}
+
+// Report usable HID links and their loss once, independently of menu status.
+void publishConnectionEvent(ConnectionEvent event) {
+  const bool connected = event != ConnectionEvent::Disconnected;
+  portENTER_CRITICAL(&uiLock);
+  if (connected != controllerConnected) {
+    controllerConnected = connected;
+    ConnectionNotice notice;
+    notice.event = event;
+    memcpy(notice.name, peerName, sizeof(notice.name));
+    connectionNotices.push(notice);
+  }
+  portEXIT_CRITICAL(&uiLock);
 }
 
 void setStatus(State state, const char *text) {
@@ -289,6 +306,7 @@ void nextChannel() {
     }
     acceptingInput = true;
     setStatus(State::Connected, "Controller connected");
+    publishConnectionEvent(automaticConnection ? ConnectionEvent::Reconnected : ConnectionEvent::Connected);
     return;
   }
   pairingError("No usable input reports");
@@ -480,6 +498,7 @@ int gapEvent(ble_gap_event *event, void *) {
     }
     case BLE_GAP_EVENT_DISCONNECT:
       if (event->disconnect.conn.conn_handle == link) {
+        publishConnectionEvent(ConnectionEvent::Disconnected);
         link = kNoLink;
         closing = acceptingInput = false;
         buttons.clear();
@@ -551,6 +570,7 @@ void connectController(const Request &request, bool automatic) {
 }
 
 void hostReset(int) {
+  publishConnectionEvent(ConnectionEvent::Disconnected);
   buttons.clear();
   link = kNoLink;
   connecting = closing = acceptingInput = false;
@@ -677,6 +697,7 @@ bool stopRadio() {
   portEXIT_CRITICAL(&uiLock);
   buttons.clear();
   setStatus(State::Off, "Bluetooth is off");
+  publishConnectionEvent(ConnectionEvent::Disconnected);
   return true;
 }
 
@@ -721,15 +742,16 @@ bool send(Command action, int index = -1) {
 }
 }
 
-void BluetoothControls::begin(Preferences &preferences, bool disableAtBoot) {
+void BluetoothControls::begin(Preferences &preferences, Startup startup) {
   settings = &preferences;
+  if (startup == Startup::Deferred) return;
   if (settings->getBytesLength("blePeer") == sizeof(lastController)) {
     settings->getBytes("blePeer", &lastController, sizeof(lastController));
     lastController.name[sizeof(lastController.name) - 1] = 0;
     if (lastController.address.type > BLE_ADDR_RANDOM) lastController = {};
   }
   const bool wasEnabled = settings->getBool(kEnabledKey, false);
-  if (disableAtBoot) {
+  if (startup == Startup::Recovery) {
     if (wasEnabled && !settings->putBool(kEnabledKey, false)) {
       startError("Could not save Bluetooth recovery");
       return;
@@ -782,8 +804,14 @@ void BluetoothControls::disable() {
     setStatus(state, "Could not save Bluetooth setting");
     return;
   }
-  radioWanted.store(false);
-  stopRadio();
+  const bool wasEnabled = radioWanted.exchange(false);
+  if (stopRadio() && wasEnabled) {
+    portENTER_CRITICAL(&uiLock);
+    ConnectionNotice notice;
+    notice.event = ConnectionEvent::TurnedOff;
+    connectionNotices.push(notice);
+    portEXIT_CRITICAL(&uiLock);
+  }
 }
 
 void BluetoothControls::suspend() {
@@ -815,9 +843,15 @@ BluetoothControls::Snapshot BluetoothControls::status() {
 }
 
 ControllerInput BluetoothControls::takeInput() { return buttons.take(); }
+BluetoothControls::ConnectionNotice BluetoothControls::takeConnectionNotice() {
+  portENTER_CRITICAL(&uiLock);
+  const auto notice = connectionNotices.pop();
+  portEXIT_CRITICAL(&uiLock);
+  return notice;
+}
 
 #else
-void BluetoothControls::begin(Preferences &, bool) {}
+void BluetoothControls::begin(Preferences &, Startup) {}
 void BluetoothControls::enableOnRestart() {}
 void BluetoothControls::disable() {}
 void BluetoothControls::suspend() {}
@@ -832,4 +866,5 @@ BluetoothControls::Snapshot BluetoothControls::status() {
   return unavailable;
 }
 ControllerInput BluetoothControls::takeInput() { return {}; }
+BluetoothControls::ConnectionNotice BluetoothControls::takeConnectionNotice() { return {}; }
 #endif

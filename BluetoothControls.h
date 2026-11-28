@@ -7,6 +7,11 @@ class Preferences;
 namespace BluetoothControls {
 constexpr int maxDevices = 5;
 enum class State { Off, RestartRequired, Starting, Ready, Scanning, Pairing, Connected, Disconnecting, Error, StartupFailed };
+enum class ConnectionEvent : uint8_t { None, Connected, Disconnected, Reconnected, TurnedOff };
+struct ConnectionNotice {
+  ConnectionEvent event = ConnectionEvent::None;
+  char name[25]{};
+};
 struct Snapshot {
   State state = State::Off;
   const char *status = "Bluetooth is off";
@@ -17,7 +22,8 @@ struct Snapshot {
   bool enabled = false;
 };
 
-void begin(Preferences &preferences, bool disableAtBoot = false);
+enum class Startup { Normal, Recovery, Deferred };
+void begin(Preferences &preferences, Startup startup = Startup::Normal);
 void enableOnRestart();
 void disable();
 void suspend();
@@ -28,4 +34,5 @@ bool pair(int device);
 bool disconnect();
 Snapshot status();
 ControllerInput takeInput();
+ConnectionNotice takeConnectionNotice();
 }

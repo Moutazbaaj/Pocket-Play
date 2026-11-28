@@ -1,0 +1,48 @@
+-- PocketPlay SDK 2
+-- Title: Sprite Lab
+
+local navy = app.rgb(15, 28, 43)
+local mint = app.rgb(108, 242, 195)
+local pale = app.rgb(248, 246, 222)
+local sprite = "\0\0\1\1\1\0\0\0" ..
+               "\0\1\2\2\2\1\0\0" ..
+               "\1\2\2\2\2\2\1\0" ..
+               "\1\2\1\2\2\1\1\0" ..
+               "\1\2\2\2\2\2\1\0" ..
+               "\0\1\1\2\1\1\2\1" ..
+               "\0\0\1\1\1\2\1\0" ..
+               "\0\0\0\0\1\1\0\0"
+
+local palette = "\0\0\255\255\249\111"
+local x, y, oldX, oldY = 156, 109, 156, 109
+local mirror = false
+local changed = true
+
+function update(dt, pressed, held, released)
+  local nextX = x + (((held & app.RIGHT) ~= 0 and 1 or 0) - ((held & app.LEFT) ~= 0 and 1 or 0))
+  local nextY = y + (((held & app.DOWN) ~= 0 and 1 or 0) - ((held & app.UP) ~= 0 and 1 or 0))
+  nextX = math.max(9, math.min(303, nextX))
+  nextY = math.max(53, math.min(185, nextY))
+  changed = nextX ~= x or nextY ~= y or (released & app.A) ~= 0
+  oldX, oldY, x, y = x, y, nextX, nextY
+  if (released & app.A) ~= 0 then
+    mirror = not mirror
+    app.tone(720, 70)
+  end
+end
+
+function draw(full)
+  if full then
+    app.clear(navy)
+    local caption = "SPRITE LAB"
+    app.text((app.WIDTH - app.textWidth(caption, 2)) // 2, 17, caption, pale, navy, 2)
+    app.rect(8, 52, 304, 142, mint)
+    app.line(8, 202, 311, 202, mint)
+    app.text(12, 212, "D-PAD MOVE   RELEASE A TO FLIP", pale, navy)
+  elseif not changed then
+    return
+  else
+    app.fill(oldX, oldY, 8, 8, navy)
+  end
+  app.blit(x, y, 8, 8, sprite, palette, 0, mirror)
+end

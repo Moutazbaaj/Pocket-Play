@@ -58,10 +58,7 @@ extern "C" {
 
 constexpr int kAudioRate = 32768;
 constexpr char kConsoleName[] = "Pocket Play";
-constexpr char kConsoleVersion[] = "1.0.2";
-#ifndef POCKETPLAY_BUILD_ID
-#define POCKETPLAY_BUILD_ID __DATE__ " " __TIME__
-#endif
+constexpr char kConsoleVersion[] = POCKETPLAY_VERSION;
 constexpr char kConsoleDeveloper[] = "Moutaz Baaj";
 constexpr char kDeveloperGitHub[] = "github.com/Moutazbaaj";
 constexpr uint8_t kDefaultVolumePercent = 30;
@@ -213,7 +210,8 @@ constexpr int kStandbyMenuItem = kMiniGamesMenuItem + 1;
 constexpr int kPhotosMenuItem = kStandbyMenuItem + 1;
 constexpr int kDoomMenuItem = kPhotosMenuItem + 1;
 constexpr int kApplicationsMenuItem = kDoomMenuItem + 1;
-constexpr int kLastHomeItem = kApplicationsMenuItem;
+constexpr int kTransferMenuItem = kApplicationsMenuItem + 1;
+constexpr int kLastHomeItem = kTransferMenuItem;
 constexpr int kHomeColumns = 3;
 constexpr int kHomeOrder[] = {
   kContinueMenuItem, kFavoritesMenuItem, kRecentMenuItem,
@@ -221,7 +219,8 @@ constexpr int kHomeOrder[] = {
   int(System::Nes), int(System::MasterSystem), int(System::GameGear),
   int(System::Genesis), kDoomMenuItem, kMiniGamesMenuItem,
   kMusicMenuItem, kFlashlightMenuItem, kPhotosMenuItem,
-  kStandbyMenuItem, kApplicationsMenuItem, kSettingsMenuItem,
+  kTransferMenuItem, kStandbyMenuItem, kApplicationsMenuItem,
+  kSettingsMenuItem,
 };
 constexpr int kHomePositions = std::size(kHomeOrder);
 constexpr int kHomeRows = (kHomePositions + kHomeColumns - 1) / kHomeColumns;
@@ -236,7 +235,7 @@ int homeFirstListRow = 0;
 // Active foreground view. Settings, About, and diagnostics can retain a paused emulator.
 enum class View {
   SystemMenu, GameList, Settings, AboutMenu, About, Diagnostics, Update, Music, NowPlaying, MusicSettings, MusicScreenOff,
-  Flashlight, Favorites, RecentlyPlayed, GameOptions, GameProfile, DeviceTools, Bluetooth, MiniGames, Standby, Photos,
+  Flashlight, Favorites, RecentlyPlayed, GameSearch, GameOptions, GameProfile, DeviceTools, Bluetooth, MiniGames, Standby, Photos,
   Playing, Paused, WifiTransfer, DoomMenu, DoomPlaying, Applications, Failed
 };
 constexpr char kDoomBootKey[] = "doomNextBoot";
@@ -483,6 +482,9 @@ std::vector<String> updateImages;
 int updateSelection = 0;
 int updateFirst = 0;
 bool updateConfirm = false;
+bool updateConfirmYes = false;
+FirmwareUpdate::ImagePreview sdUpdatePreview;
+bool firmwareUpdated = false;
 constexpr int kAboutMenuRows = 4;
 constexpr int kVisibleUpdateRows = 5;
 ToolScreen toolScreen = ToolScreen::Menu;
@@ -526,6 +528,10 @@ size_t gbaAudioEnd = 0;
 bool gbaAudioPrimed = false;
 uint8_t *ownedRom = nullptr;
 std::array<std::vector<String>, kSystemCount> gamesBySystem;
+String gameSearchQuery;
+std::vector<uint16_t> gameSearchMatches;
+int gameSearchSelection = 0;
+bool gameSearchFocused = false;
 MusicPlayer musicPlayer;
 constexpr char kMusicRoot[] = "/music";
 // Keep the browsed folder and the playback queue separate. Both reference completed indexes.
@@ -814,17 +820,52 @@ bool isGameListView() {
   return view == View::GameList || view == View::Favorites || view == View::RecentlyPlayed;
 }
 
-// Select the list source behind the game browser, favorites, or recent history.
-const std::vector<String> &visibleGames() {
+// Use indexes into the current console library to avoid copying ROM paths.
+void refreshGameSearch() {
+  gameSearchMatches.clear();
+  if (gameSearchQuery.isEmpty()) return;
+  const std::string_view query(gameSearchQuery.c_str(), gameSearchQuery.length());
+  const auto &games = currentGames();
+  for (size_t i = 0; i < games.size(); ++i) {
+    std::string_view title(fileName(games[i]));
+    title = title.substr(0, title.find_last_of('.'));
+    const auto match = std::search(title.begin(), title.end(), query.begin(), query.end(),
+                                   [](unsigned char left, unsigned char right) {
+                                     return tolower(left) == tolower(right);
+                                   });
+    if (match != title.end()) gameSearchMatches.push_back(uint16_t(i));
+  }
+}
+
+void clearGameSearch() {
+  gameSearchQuery.clear();
+  gameSearchMatches.clear();
+  gameSearchSelection = 0;
+  gameSearchFocused = false;
+}
+
+bool gameSearchActive() {
+  return view == View::GameList && !gameSearchQuery.isEmpty();
+}
+
+const std::vector<String> &gameListSource() {
   if (view == View::Favorites) return favoriteGames;
   if (view == View::RecentlyPlayed) return recentGames;
   return currentGames();
 }
 
-// Return the cursor corresponding to visibleGames().
+int visibleGameCount() {
+  return int(gameSearchActive() ? gameSearchMatches.size() : gameListSource().size());
+}
+
+const String &visibleGameAt(int index) {
+  return gameListSource()[gameSearchActive() ? gameSearchMatches[index] : index];
+}
+
 int &visibleGameSelection() {
   if (view == View::Favorites) return favoritesSelection;
   if (view == View::RecentlyPlayed) return recentSelection;
+  if (gameSearchActive()) return gameSearchSelection;
   return currentGameSelection();
 }
 
@@ -1163,15 +1204,17 @@ void scanCard(bool showBootProgress = false) {
     games.clear();
   }
   gameSelections.fill(0);
+  gameSearchMatches.clear();
+  gameSearchSelection = 0;
   favoriteGames.clear();
   recentGames.clear();
   favoritesSelection = recentSelection = 0;
-  if (sdReady) {
-    SD.end();
-  }
   if (showBootProgress) drawBootProgress(BootStage::Mounting);
   const uint32_t mountStartedAt = millis();
-  sdReady = mountCard();
+  if (!WifiTransfer::active()) {
+    if (sdReady) SD.end();
+    sdReady = mountCard();
+  }
   if (!sdReady) return;
 
   const uint32_t indexStartedAt = millis();
@@ -1188,6 +1231,7 @@ void scanCard(bool showBootProgress = false) {
     std::sort(games.begin(), games.end(), gameNameLess);
     total += games.size();
   }
+  refreshGameSearch();
   Serial.printf("SD mounted in %lu ms. Indexed %u games in %lu ms.\n",
                 static_cast<unsigned long>(indexStartedAt - mountStartedAt), unsigned(total),
                 static_cast<unsigned long>(millis() - indexStartedAt));
@@ -1234,6 +1278,7 @@ constexpr HomeAppInfo kHomeApps[] = {
   {"PHOTOS", "SD ALBUMS", 0xB67F, "PHOTOS"},
   {"DOOM", "SD IWADS", 0xFA49, "DOOM"},
   {"APPLICATIONS", "MICROSD APPS", 0x47BA, "APPS"},
+  {"TRANSFER", "WI-FI", 0x5DDF, "TRANSFER"},
 };
 static_assert(std::size(kHomeApps) == kLastHomeItem - kMusicMenuItem + 1);
 constexpr int kMenuValueCenter = 230;
@@ -1260,30 +1305,10 @@ bool refreshBatteryReading() {
 }
 
 constexpr int kMenuIndicatorRight = Screen::width - 4;
-
-// Paint the cached charge estimate or unavailable icon in the header.
-void drawBatteryIndicator(uint16_t background) {
-  constexpr int right = kMenuIndicatorRight;
-  constexpr int x = right - 4 * 8 - 2 - 12;
-  constexpr int y = 13;
-  constexpr uint16_t green = 0x47E8;
-  constexpr uint16_t red = 0xFA49;
-  const int percent = batteryGauge.percent();
-  uint16_t color = Screen::theme.muted;
-  char label[5] = "--%";
-  if (percent >= 0) {
-    color = Screen::themeAccent(percent <= BatteryGauge::lowPercent ? red : green);
-    snprintf(label, sizeof(label), "%u%%", unsigned(percent));
-  }
-  Screen::fill(x, y, right - x, 10, background);
-  Screen::fill(x, y, 10, 10, color);
-  Screen::fill(x + 1, y + 1, 8, 8, background);
-  Screen::fill(x + 10, y + 3, 2, 4, color);
-  if (percent > 0) {
-    Screen::fill(x + 2, y + 2, (percent * 6 + 99) / 100, 6, color);
-  }
-  Screen::text(right - int(strlen(label)) * 8, y + 1, label, color, background);
-}
+constexpr int kStatusGlyphWidth = 8;
+constexpr int kStatusCellWidth = kStatusGlyphWidth + 1;
+constexpr int kMenuStatusWidth = 4 * Screen::compactTextAdvance + 4 * kStatusCellWidth;
+constexpr int kMenuStatusLeft = kMenuIndicatorRight - kMenuStatusWidth;
 
 // Refresh the header clock only when its formatted minute changes or the header is redrawn.
 void drawClockIndicator(uint16_t background, bool force) {
@@ -1304,24 +1329,96 @@ void drawClockIndicator(uint16_t background, bool force) {
   }
 }
 
-// Paint the battery and clock after a full menu draw using the supplied background color.
+// Pack the visible radios, battery, and percentage against the right edge above the clock.
+void drawMenuStatusRow(uint16_t background, bool force) {
+  constexpr uint8_t bluetooth[] = {0x08, 0x0C, 0x4A, 0x2C, 0x18, 0x2C, 0x4A, 0x0C, 0x08};
+  constexpr uint8_t wifi[] = {0x00, 0x3C, 0x42, 0x81, 0x18, 0x24, 0x00, 0x18, 0x00};
+  constexpr uint8_t arrows[] = {0x08, 0x0C, 0xFE, 0x0C, 0x08, 0x30, 0x7F, 0x30, 0x10};
+  constexpr int height = std::size(bluetooth);
+  constexpr int y = 12;
+
+  enum Status : unsigned {
+    BluetoothOn = 1, ControllerConnected = 2, WifiOn = 4, ClientConnected = 8, TransferActive = 16,
+  };
+  static uint32_t sampledAt = 0;
+  static unsigned radios = 0;
+  static unsigned drawnRadios = 0;
+  static int drawnPercent = -2;
+  const uint32_t now = millis();
+  if (force || now - sampledAt >= 250) {
+    sampledAt = now;
+    const auto bt = BluetoothControls::status();
+    const bool wifiOn = WifiTransfer::active();
+    const bool peer = wifiOn && WifiTransfer::clientConnected();
+    radios = 0;
+    if (bt.enabled) radios |= BluetoothOn;
+    if (bt.state == BluetoothControls::State::Connected) radios |= ControllerConnected;
+    if (wifiOn) radios |= WifiOn;
+    if (peer) radios |= ClientConnected;
+    if (peer && WifiTransfer::transferring()) radios |= TransferActive;
+  }
+
+  const int percent = batteryGauge.percent();
+  if (!force && radios == drawnRadios && percent == drawnPercent) return;
+  drawnRadios = radios;
+  drawnPercent = percent;
+
+  char label[5] = "--%";
+  uint16_t batteryColor = Screen::theme.muted;
+  uint8_t battery[] = {0, 0x7E, 0x42, 0x43, 0x43, 0x43, 0x42, 0x7E, 0};
+  if (percent >= 0) {
+    snprintf(label, sizeof(label), "%u%%", unsigned(percent));
+    batteryColor = Screen::themeAccent(percent <= BatteryGauge::lowPercent ? 0xFA49 : 0x47E8);
+    const int fillWidth = (percent * 4 + 99) / 100;
+    const uint8_t fill = 0x3Cu & (0xFFu << (6 - fillWidth));
+    for (int row = 3; row <= 5; ++row) battery[row] |= fill;
+  }
+
+  const int labelWidth = int(strlen(label)) * Screen::compactTextAdvance;
+  int x = kMenuStatusWidth - labelWidth - kStatusCellWidth;
+  alignas(4) uint16_t pixels[kMenuStatusWidth * height];
+  std::fill_n(pixels, std::size(pixels), background);
+  auto paint = [&](const uint8_t *glyph, uint16_t color, uint16_t bg) {
+    for (int row = 0; row < height; ++row) {
+      for (int column = 0; column < kStatusGlyphWidth; ++column) {
+        pixels[row * kMenuStatusWidth + x + column] = glyph[row] & (0x80 >> column) ? color : bg;
+      }
+    }
+    x -= kStatusCellWidth;
+  };
+
+  paint(battery, batteryColor, background);
+  const uint16_t wifiBackground = Screen::lightTheme() ? Screen::darkTheme.header : background;
+  if (radios & ClientConnected) paint(arrows, radios & TransferActive ? 0x3DFF : Screen::white, wifiBackground);
+  if (radios & WifiOn) paint(wifi, Screen::white, wifiBackground);
+  if (radios & BluetoothOn) {
+    const uint16_t blue = Screen::lightTheme() ? 0x0316 : 0x45FF;
+    paint(bluetooth, radios & ControllerConnected ? blue : 0x8410, background);
+  }
+  Screen::drawRgb565(pixels, kMenuStatusLeft, y, kMenuStatusWidth, height);
+  Screen::marqueeText(kMenuIndicatorRight - labelWidth, y + 1, labelWidth, label, 0,
+                      batteryColor, background, Screen::TextFont::Compact);
+}
+
+// Paint battery, clock, and connectivity after a full menu draw.
 void drawMenuIndicators(uint16_t background) {
   refreshBatteryReading();
-  drawBatteryIndicator(background);
+  drawMenuStatusRow(background, true);
   drawClockIndicator(background, true);
 }
 
 // Refresh menu indicators and continue battery sampling while the Music screen is off.
 void serviceMenuIndicators() {
   if (view == View::Playing || AppRuntime::running() ||
+      (view == View::MiniGames && miniScreen != MiniScreen::Menu) ||
       (view == View::DeviceTools && toolScreen == ToolScreen::Display)) {
     return;
   }
-  const bool batteryChanged = refreshBatteryReading();
+  refreshBatteryReading();
   if (view == View::MusicScreenOff) return;
 
   const uint16_t background = view == View::Failed ? Screen::theme.background : Screen::theme.header;
-  if (batteryChanged) drawBatteryIndicator(background);
+  drawMenuStatusRow(background, false);
   drawClockIndicator(background, false);
 }
 
@@ -1342,7 +1439,9 @@ void drawHeader(const char *title, const char *subtitle, uint16_t accent) {
   menuStatusVisible = false;
   Screen::fill(0, 0, Screen::width, 4, accent);
   Screen::fill(0, 4, Screen::width, 41, Screen::theme.header);
-  Screen::text(12, 10, title, Screen::theme.text, Screen::theme.header, 2);
+  constexpr int titleX = 12;
+  const int titleScale = titleX + int(strlen(title)) * 16 <= kMenuStatusLeft ? 2 : 1;
+  Screen::text(titleX, titleScale == 2 ? 10 : 14, title, Screen::theme.text, Screen::theme.header, titleScale);
   Screen::text(13, 35, subtitle, Screen::theme.muted, Screen::theme.header);
   drawMenuIndicators(Screen::theme.header);
 }
@@ -1430,6 +1529,14 @@ void drawHomeAppIcon(int item, int x, int y, uint16_t color, uint16_t bg) {
       Screen::fill(x + 7, y + 5, 3, 3, bg);
       Screen::fill(x + 14, y + 5, 3, 3, bg);
       Screen::fill(x + 8, y + 14, 8, 3, color);
+      break;
+    case kTransferMenuItem:
+      Screen::fill(x + 3, y + 5, 17, 2, color);
+      Screen::fill(x + 4, y + 12, 17, 2, color);
+      for (int step = 0; step < 4; ++step) {
+        Screen::fill(x + 17 + step, y + 2 + step, 2, 8 - 2 * step, color);
+        Screen::fill(x + 5 - step, y + 9 + step, 2, 8 - 2 * step, color);
+      }
       break;
     case kApplicationsMenuItem:
       Screen::fill(x + 4, y + 1, 18, 15, color);
@@ -1736,9 +1843,11 @@ void drawHomeCarousel(int previousSelection) {
     const int neighbor = kHomeOrder[stepHomePosition(position, step)];
     const uint16_t accent = homeItemAccent(neighbor);
     constexpr int y = 87;
-    const int x = step < 0 ? 6 : Screen::width - 66;
-    const int center = x + 30;
-    drawCard(x, y, 60, 74, false, accent);
+    constexpr int cardWidth = 60;
+    constexpr int margin = 6;
+    const int x = step < 0 ? margin : Screen::width - margin - cardWidth;
+    const int center = x + cardWidth / 2;
+    drawCard(x, y, cardWidth, 74, false, accent);
     drawCenteredText(center, y + 8, step < 0 ? "<" : ">", Screen::theme.text, Screen::theme.panel);
     if (neighbor < kMusicMenuItem) {
       const auto system = static_cast<System>(neighbor);
@@ -1750,8 +1859,13 @@ void drawHomeCarousel(int previousSelection) {
       drawCenteredText(center, y + 54, label, Screen::theme.muted, Screen::theme.panel);
     } else {
       drawHomeAppIcon(neighbor, center - 13, y + 25, accent, Screen::theme.panel);
-      drawCenteredText(center, y + 54, kHomeApps[neighbor - kMusicMenuItem].shortTitle,
-                           Screen::theme.muted, Screen::theme.panel);
+      const char *label = kHomeApps[neighbor - kMusicMenuItem].shortTitle;
+      constexpr int labelWidth = cardWidth - 8;
+      if (strlen(label) * 8 > labelWidth) {
+        Screen::compactLabel(center, y + 54, label, Screen::theme.muted, Screen::theme.panel);
+      } else {
+        drawCenteredText(center, y + 54, label, Screen::theme.muted, Screen::theme.panel);
+      }
     }
   }
   drawHomeCarouselCard();
@@ -2403,9 +2517,8 @@ void serviceGameCover(bool controlsActive) {
   if (!gameCoverPending || millis() - gameCoverQueuedAt < kCoverIdleMs) return;
 
   gameCoverPending = false;
-  const auto &games = visibleGames();
-  if (games.empty()) return;
-  const String &romPath = games[visibleGameSelection()];
+  if (!visibleGameCount() || (view == View::GameList && gameSearchFocused)) return;
+  const String &romPath = visibleGameAt(visibleGameSelection());
   const String directory = romPath.substring(0, romPath.lastIndexOf('/') + 1) + "imagesets/";
   if (!sdReady || !GameCover::start(directory + fileTitle(romPath) + ".bmp",
                                    directory + fileName(romPath) + ".bmp")) {
@@ -2421,10 +2534,20 @@ void drawGameList(bool listOnSerial, int previousSelection = -1) {
   const char *title = view == View::Favorites ? "FAVORITES" :
                       view == View::RecentlyPlayed ? "RECENTLY PLAYED" : systemTitle(selectedSystem);
   if (fullRedraw) {
-    drawHeader(title, "A: PLAY   MENU: GAME OPTIONS   B: HOME", accent);
+    drawHeader(title, mixedLibrary ? "A: PLAY   MENU: GAME OPTIONS   B: HOME" :
+                                      "LEFT: SEARCH   A: OPEN   MENU: OPTIONS", accent);
   }
-  const auto &games = visibleGames();
-  const int count = int(games.size());
+  const int count = visibleGameCount();
+  if (!mixedLibrary && !count) gameSearchFocused = true;
+  const bool searchSelected = !mixedLibrary && gameSearchFocused;
+  if (!mixedLibrary && fullRedraw) {
+    const uint16_t bg = searchSelected ? Screen::theme.selected : Screen::theme.panel;
+    drawCard(6, 51, 205, 18, searchSelected, accent);
+    const String label = gameSearchActive() ? String("FIND: ") + gameSearchQuery.substring(0, 16) :
+                                              String("SEARCH GAMES");
+    Screen::text(18, 56, label.c_str(), Screen::theme.text, bg);
+    Screen::text(196, 56, ">", accent, bg);
+  }
   int &selection = visibleGameSelection();
   if (selection >= count) {
     selection = 0;
@@ -2432,25 +2555,26 @@ void drawGameList(bool listOnSerial, int previousSelection = -1) {
   const bool coverChanged = fullRedraw || selection != previousSelection || !count;
   if (coverChanged) {
     GameCover::cancel();
-    gameCoverPending = count > 0;
+    gameCoverPending = count > 0 && !searchSelected;
     gameCoverQueuedAt = millis();
   }
-  const int firstRow = (selection / kRowsPerPage) * kRowsPerPage;
-  const int endRow = min(count, firstRow + kRowsPerPage);
-  const bool pageChanged = fullRedraw || previousSelection / kRowsPerPage != selection / kRowsPerPage;
-  const int drawEnd = fullRedraw ? endRow : firstRow + kRowsPerPage;
+  const int rowsPerPage = mixedLibrary ? kRowsPerPage : kRowsPerPage - 1;
+  const int firstRow = (selection / rowsPerPage) * rowsPerPage;
+  const int endRow = min(count, firstRow + rowsPerPage);
+  const bool pageChanged = fullRedraw || previousSelection / rowsPerPage != selection / rowsPerPage;
+  const int drawEnd = fullRedraw ? endRow : firstRow + rowsPerPage;
   for (int i = firstRow; i < drawEnd; ++i) {
     if (!pageChanged && i != selection && i != previousSelection) {
       continue;
     }
-    const int y = 51 + (i - firstRow) * 20;
+    const int y = 51 + (i - firstRow + int(!mixedLibrary)) * 20;
     if (i >= endRow) {
       Screen::fill(6, y, 205, 18, Screen::theme.background);
       continue;
     }
-    const bool selected = i == selection;
+    const bool selected = i == selection && !searchSelected;
     const uint16_t bg = selected ? Screen::theme.selected : Screen::theme.panel;
-    const auto &path = games[i];
+    const auto &path = visibleGameAt(i);
     drawCard(6, y, 205, 18, selected, mixedLibrary ? romAccent(path) : accent);
     if (isFavorite(path)) Screen::text(16, y + 5, "*", Screen::themeAccent(0xFEA8), bg);
     const String gameTitle = fileTitle(path, 22);
@@ -2471,7 +2595,7 @@ void drawGameList(bool listOnSerial, int previousSelection = -1) {
   if (listOnSerial) {
     Serial.printf("\n%s. W/S select, J or I play, M game options, D stars, K returns, R rescans.\n", title);
     for (int i = firstRow; i < endRow; ++i) {
-      Serial.printf("%c %s\n", i == selection ? '>' : ' ', fileName(games[i]));
+      Serial.printf("%c %s\n", i == selection && !searchSelected ? '>' : ' ', fileName(visibleGameAt(i)));
     }
   }
   if (!sdReady) {
@@ -2485,16 +2609,23 @@ void drawGameList(bool listOnSerial, int previousSelection = -1) {
     } else if (view == View::RecentlyPlayed) {
       snprintf(empty, sizeof(empty), "NO RECENT GAMES");
       hint = "PLAY A GAME TO ADD IT HERE";
+    } else if (gameSearchActive()) {
+      snprintf(empty, sizeof(empty), "NO MATCHING GAMES");
+      hint = "A: EDIT SEARCH   B: CLEAR";
     } else {
       snprintf(empty, sizeof(empty), "NO %s GAMES FOUND", systemExtension(selectedSystem));
     }
     Screen::text(28, 126, empty, Screen::theme.muted, Screen::theme.background);
     Screen::text(28, 154, hint, Screen::theme.muted, Screen::theme.background);
   } else if (pageChanged || menuStatusVisible) {
-    const int page = firstRow / kRowsPerPage + 1;
-    const int pages = (count + kRowsPerPage - 1) / kRowsPerPage;
-    char info[48];
-    snprintf(info, sizeof(info), "%d GAMES   PAGE %d/%d   RIGHT: STAR", count, page, pages);
+    const int page = firstRow / rowsPerPage + 1;
+    const int pages = (count + rowsPerPage - 1) / rowsPerPage;
+    char info[40];
+    if (gameSearchActive()) {
+      snprintf(info, sizeof(info), "%d MATCHES   PAGE %d/%d   B: CLEAR", count, page, pages);
+    } else {
+      snprintf(info, sizeof(info), "%d GAMES   PAGE %d/%d   RIGHT: STAR", count, page, pages);
+    }
     if (!fullRedraw) {
       // The footer may contain a load or sleep status from the previous action.
       clearMenuFooter();
@@ -3305,9 +3436,10 @@ void drawAboutStats(AboutSection section) {
     snprintf(lines[6], sizeof(lines[6]), "TFT: %d x %d ILI9341", Screen::width, Screen::height);
   } else if (section == AboutSection::Build) {
     snprintf(lines[0], sizeof(lines[0]), "Firmware: %s", kConsoleVersion);
-    snprintf(lines[1], sizeof(lines[1]), "Build ID: %.24s", POCKETPLAY_BUILD_ID);
+    snprintf(lines[1], sizeof(lines[1]), "Build ID: %.24s", FirmwareUpdate::buildId());
     snprintf(lines[2], sizeof(lines[2]), "Arduino-ESP32 %s", ESP_ARDUINO_VERSION_STR);
     snprintf(lines[3], sizeof(lines[3]), "ESP-IDF %.26s", ESP.getSdkVersion());
+    snprintf(lines[4], sizeof(lines[4]), "Built: %s", FirmwareUpdate::buildDate());
   } else {
     unsigned total = 0;
     for (size_t i = 0; i < kSystemCount; ++i) {
@@ -3394,14 +3526,68 @@ void scanUpdateImages(const char *directory) {
   }
 }
 
+void drawUpdateChoices(bool yes) {
+  constexpr int width = 138;
+  const uint16_t accent = Screen::theme.accent;
+  for (int i = 0; i < 2; ++i) {
+    const bool selected = yes == bool(i);
+    const int x = 18 + i * 146;
+    drawCard(x, 188, width, 28, selected, accent);
+    drawCenteredText(x + width / 2, 198, i ? "YES" : "NO", Screen::theme.text,
+                     selected ? Screen::theme.selected : Screen::theme.panel);
+  }
+}
+
+void drawUpdateConfirmation(const char *fileName, const char *source,
+                            const FirmwareUpdate::ImageInfo &image, bool yes) {
+  const uint16_t accent = Screen::theme.accent;
+  const uint16_t bg = Screen::theme.panel;
+  drawHeader("INSTALL UPDATE?", "D-PAD: CHOOSE   A: CONFIRM   B: CANCEL", accent);
+  drawCard(8, 51, 304, 129, false, accent);
+  char line[37];
+  Screen::text(18, 58, source, Screen::theme.muted, bg);
+  snprintf(line, sizeof(line), "%.36s", fileName);
+  Screen::text(18, 73, line, Screen::theme.text, bg);
+  snprintf(line, sizeof(line), "Version: %s > %s", kConsoleVersion,
+           image.version[0] ? image.version : "Unknown");
+  Screen::text(18, 88, line, accent, bg);
+  snprintf(line, sizeof(line), "Built: %s", image.builtAt[0] ? image.builtAt : "Unavailable");
+  Screen::text(18, 103, line, Screen::theme.text, bg);
+  snprintf(line, sizeof(line), "Build ID: %s", image.buildId[0] ? image.buildId : "Unavailable");
+  Screen::text(18, 118, line, Screen::theme.text, bg);
+  snprintf(line, sizeof(line), "Arduino-ESP32: %s", image.arduinoCore[0] ? image.arduinoCore : "Unavailable");
+  Screen::text(18, 133, line, Screen::theme.text, bg);
+  snprintf(line, sizeof(line), "ESP-IDF: %.27s", image.idfVersion[0] ? image.idfVersion : "Unavailable");
+  Screen::text(18, 148, line, Screen::theme.text, bg);
+  snprintf(line, sizeof(line), "ESP32-S3 / %u bytes", unsigned(image.size));
+  Screen::text(18, 163, line, Screen::theme.muted, bg);
+  drawUpdateChoices(yes);
+  Screen::text(12, 226, "KEEP THE CONSOLE POWERED", Screen::theme.muted, Screen::theme.background);
+}
+
+void drawFirmwareUpdated() {
+  constexpr int center = Screen::width / 2;
+  const uint16_t accent = Screen::theme.accent;
+  const uint16_t bg = Screen::theme.panel;
+  drawHeader("UPDATE COMPLETE", "", accent);
+  drawCard(24, 63, 272, 103, false, accent);
+  char line[37];
+  snprintf(line, sizeof(line), "Version %s", kConsoleVersion);
+  drawCenteredText(center, 77, line, Screen::theme.text, bg, 2);
+  drawCenteredText(center, 107, "Firmware updated successfully.", Screen::theme.text, bg);
+  snprintf(line, sizeof(line), "Built: %s", FirmwareUpdate::buildDate());
+  drawCenteredText(center, 125, line, Screen::theme.muted, bg);
+  snprintf(line, sizeof(line), "ID: %s", FirmwareUpdate::buildId());
+  drawCenteredText(center, 142, line, Screen::theme.muted, bg);
+  drawCard(106, 181, 108, 30, true, accent);
+  drawCenteredText(center, 192, "OK (A)", Screen::theme.text, Screen::theme.selected);
+}
+
 void drawUpdates(bool full = true) {
   const auto accent = Screen::theme.accent;
   if (updateConfirm) {
-    drawHeader("INSTALL UPDATE?", "A: INSTALL   B / MENU: CANCEL", accent);
-    drawCard(8, 58, 304, 90, false, accent);
-    Screen::text(18, 74, fileTitle(updateImages[updateSelection], 34).c_str(), Screen::theme.text, Screen::theme.panel);
-    Screen::text(18, 98, "Keep the console powered.", Screen::theme.muted, Screen::theme.panel);
-    Screen::text(18, 122, "Pocket Play restarts after install.", Screen::theme.muted, Screen::theme.panel);
+    drawUpdateConfirmation(fileName(updateImages[updateSelection]), "MICROSD UPDATE",
+                           sdUpdatePreview.info, updateConfirmYes);
     return;
   }
   if (full) drawHeader("UPDATE", "A: SELECT   B / MENU: BACK", accent);
@@ -3456,7 +3642,7 @@ void drawFirmwareInstall(int percent, bool full, bool automaticRestart) {
     if (!full) Screen::fill(0, 80, Screen::width, 36, bg);
     drawCenteredText(center, 80, ready ? "UPDATE READY" : "INSTALLING UPDATE", Screen::theme.text, bg, 2);
     const char *message = "Keep the console powered.";
-    if (ready) message = automaticRestart ? "Restarting Pocket Play..." : "Restart console to apply.";
+    if (ready) message = automaticRestart ? "Restarting Pocket Play..." : "A or browser: restart console.";
     drawCenteredText(center, 108, message, Screen::theme.muted, bg);
   }
   const int filled = barWidth * percent / 100;
@@ -3488,19 +3674,45 @@ void handleUpdates(uint16_t pressed) {
     drawUpdates(false);
     return;
   }
-  if (!(pressed & (GB_PAD_A | GB_PAD_START))) return;
+  if (updateConfirm && !(pressed & GB_PAD_A) && (pressed & (GB_PAD_LEFT | GB_PAD_RIGHT | GB_PAD_UP | GB_PAD_DOWN))) {
+    updateConfirmYes = (pressed & (GB_PAD_RIGHT | GB_PAD_DOWN)) != 0;
+    drawUpdateChoices(updateConfirmYes);
+    return;
+  }
+  if (!(pressed & (updateConfirm ? GB_PAD_A : GB_PAD_A | GB_PAD_START))) return;
   if (settingsReturnView == View::Paused || DeviceLog::recording()) {
     showStatus(settingsReturnView == View::Paused ? "Save and quit the game first." : "Stop the diagnostic log first.");
     return;
   }
   if (!updateConfirm) {
+    const auto result = FirmwareUpdate::previewFromSd(updateImages[updateSelection].c_str(), sdUpdatePreview);
+    using Result = FirmwareUpdate::Result;
+    if (result != Result::Ready) {
+      switch (result) {
+        case Result::Unavailable: showStatus("Update unavailable. Check USB setup."); break;
+        case Result::TooLarge: showStatus("Firmware exceeds the 3 MiB app slot."); break;
+        case Result::Interrupted: showStatus("Could not read the file from microSD."); break;
+        default: showStatus("Invalid firmware or different wiring."); break;
+      }
+      return;
+    }
     updateConfirm = true;
+    updateConfirmYes = false;
     drawUpdates();
+    return;
+  }
+  if (!updateConfirmYes) {
+    updateConfirm = false;
+    drawUpdates();
+    return;
+  }
+  if (!WifiTransfer::reserveLocalUpdate()) {
+    showStatus("Wait for the Wi-Fi transfer to finish.");
     return;
   }
   stopBackgroundMusicPump();
   drawFirmwareInstall(0, true, true);
-  const auto result = FirmwareUpdate::installFromSd(updateImages[updateSelection].c_str(),
+  const auto result = FirmwareUpdate::installFromSd(updateImages[updateSelection].c_str(), sdUpdatePreview,
                                                    [](int percent) { drawFirmwareInstall(percent, false, true); });
   using Result = FirmwareUpdate::Result;
   if (result == Result::Ready) {
@@ -3509,13 +3721,14 @@ void handleUpdates(uint16_t pressed) {
     ESP.restart();
     return;
   }
+  WifiTransfer::releaseLocalUpdate();
   startBackgroundMusicPump(false);
   updateConfirm = false;
   drawUpdates();
   switch (result) {
     case Result::Unavailable: showStatus("Update unavailable. Check USB setup."); break;
     case Result::TooLarge: showStatus("Firmware exceeds the 3 MiB app slot."); break;
-    case Result::WrongImage: showStatus("Invalid firmware or different wiring."); break;
+    case Result::WrongImage: showStatus("Image changed or failed validation."); break;
     case Result::Interrupted: showStatus("Could not read the file from microSD."); break;
     case Result::FlashError: showStatus("Could not install firmware."); break;
     case Result::Ready: break;
@@ -3627,6 +3840,8 @@ void restartForConnectivity(bool pending, const char *enableHint, const char *re
     showStatus("Save and quit the game first.");
   } else if (DeviceLog::recording()) {
     showStatus("Stop the diagnostic log first.");
+  } else if (!WifiTransfer::claimConsoleRestart()) {
+    showStatus("Wait for the Wi-Fi transfer to finish.");
   } else {
     showStatus(restarting);
     Serial.flush();
@@ -4309,6 +4524,7 @@ const char *changeGameFile(const String &oldPath, const String &newPath) {
   replaceGamePath(updated, oldPath, newPath);
   if (!deleting) std::sort(updated.begin(), updated.end(), gameNameLess);
   replaceGameList(library, std::move(updated), gameSelections[type], oldPath, newPath);
+  if (type == systemIndex(selectedSystem)) refreshGameSearch();
   replaceGameList(favoriteGames, std::move(favorites), favoritesSelection, oldPath, newPath);
   replaceGameList(recentGames, std::move(recent), recentSelection, oldPath, newPath);
   if (sameGameFile(lastPlayedPath, oldPath)) {
@@ -4343,6 +4559,7 @@ void drawTextKey(int key, uint16_t accent) {
   const uint16_t bg = selected ? Screen::theme.selected : Screen::theme.panel;
   const char character[] = {action ? '\0' : char(keyboardUppercase ? kGameNameKeys[key] : tolower(kGameNameKeys[key])), '\0'};
   const char *label = action ? kGameNameEditActions[col] : *character == ' ' ? "SP" : character;
+  if (view == View::GameSearch && key == kGameNameSave) label = "FIND";
   Screen::fill(x, y, width, 16, bg);
   if (selected) Screen::fill(x, y, 2, 16, accent);
   Screen::text(x + (width - int(strlen(label)) * 8) / 2, y + 4, label, Screen::theme.text, bg);
@@ -4516,6 +4733,27 @@ bool handleTextEditor(uint16_t pressed, size_t maxBytes, uint16_t accent, const 
     Screen::text(12, 225, "B: ERASE    CASE: UPPER / LOWER", Screen::theme.muted, Screen::theme.background);
   }
   return false;
+}
+
+constexpr char kSearchEditorHint[] = "START OR FIND TO SEARCH";
+
+void drawGameSearch() {
+  drawTextEditor("SEARCH GAMES", systemAccent(selectedSystem), kSearchEditorHint);
+}
+
+void handleGameSearch(uint16_t pressed) {
+  const bool canceled = pressed & kMenuKey;
+  if (!canceled) {
+    if (!(pressed & GB_PAD_START) &&
+        !handleTextEditor(pressed, 48, systemAccent(selectedSystem), kSearchEditorHint)) return;
+    editedText.trim();
+    gameSearchQuery = editedText;
+    gameSearchSelection = 0;
+    refreshGameSearch();
+  }
+  view = View::GameList;
+  if (!canceled) gameSearchFocused = !visibleGameCount();
+  drawGameList(true);
 }
 
 void handleWifiEditor(uint16_t pressed) {
@@ -4771,6 +5009,7 @@ void stopVideoPresenter() {
   }
   asyncVideo = false;
   Screen::endGbaVideo();
+  Screen::setMenuNotifications(true);
 }
 
 // Initialize Gnuboy when a GB or GBC game opens. Keep its frame out of the launcher heap.
@@ -5581,7 +5820,7 @@ void drawButtonTest(uint16_t held, bool all) {
 
 // Show calibrated battery millivolts separately from the smoothed charge estimate.
 void drawPowerTestReadings() {
-  if (refreshBatteryReading()) drawBatteryIndicator(Screen::theme.header);
+  if (refreshBatteryReading()) drawMenuStatusRow(Screen::theme.header, false);
   char voltage[32] = "Voltage now: unavailable";
   const uint32_t millivolts = batteryGauge.latestMillivolts();
   if (millivolts) snprintf(voltage, sizeof(voltage), "Voltage now: %u mV", unsigned(millivolts));
@@ -5955,6 +6194,7 @@ void recordGameFrame(bool draw, int64_t coreUs) {
 
 // Restore the game display and audio pipelines and restart the emulator frame deadline.
 void resumeGame() {
+  Screen::setMenuNotifications(false);
   Screen::fill(0, 0, Screen::width, Screen::height, Screen::black);
   if (flashlightOn) {
     // Latch a lit color before handing the TFT bus to gameplay.
@@ -6061,6 +6301,7 @@ esp_err_t sleepUntilConsoleWake() {
 }
 
 void drawDoomMenu();
+void drawWifiTransfer();
 
 // Restore the active view and its indicators after the TFT wakes.
 void redrawAfterConsoleSleep() {
@@ -6069,6 +6310,7 @@ void redrawAfterConsoleSleep() {
     case View::GameList:
     case View::Favorites:
     case View::RecentlyPlayed: drawGameList(false); break;
+    case View::GameSearch: drawGameSearch(); break;
     case View::GameOptions: drawGameOptions(); break;
     case View::GameProfile: drawGameProfile(); break;
     case View::DeviceTools: drawDeviceTools(); break;
@@ -6080,6 +6322,7 @@ void redrawAfterConsoleSleep() {
       else closeApplication(true);
       break;
     case View::DoomMenu: drawDoomMenu(); break;
+    case View::WifiTransfer: drawWifiTransfer(); break;
     case View::Standby: StandbyDisplay::draw(); break;
     case View::Photos: PhotoViewer::draw(); break;
     case View::Settings: drawSettings(false); break;
@@ -6106,6 +6349,11 @@ void redrawAfterConsoleSleep() {
 // Save pending cartridge data, stop display and audio activity, sleep, and restore the console state.
 void sleepConsole(bool resumeGameOnWake) {
   const bool playingGame = view == View::Playing;
+  if (WifiTransfer::active()) {
+    if (playingGame) Serial.println("Stop Wi-Fi before sleeping.");
+    else showStatus("Stop Wi-Fi before sleeping.");
+    return;
+  }
   if (!consoleWakePinsAvailable()) {
     if (playingGame) Serial.println("Sleep needs physical Start and Select.");
     else showStatus("Sleep needs physical Start and Select.");
@@ -6273,6 +6521,10 @@ void handleSettings(uint16_t pressed) {
     case SettingsItem::WifiName:
     case SettingsItem::WifiPassword:
       if (enter) {
+        if (WifiTransfer::active()) {
+          showStatus("Stop Wi-Fi before editing credentials.");
+          break;
+        }
         wifiField = item == SettingsItem::WifiName ? WifiField::Name : WifiField::Password;
         openTextEditor(wifiField == WifiField::Name ? WifiTransfer::networkName() : WifiTransfer::password());
         drawWifiEditor();
@@ -6318,7 +6570,7 @@ void handleSettings(uint16_t pressed) {
 void serviceAutoSleep(bool inputActive) {
   const uint32_t now = millis();
   const bool playingMusic = musicPlayer.isOpen() && !musicPaused && !hasPausedGame();
-  if (inputActive || DeviceLog::recording() || view == View::Playing || view == View::Failed ||
+  if (inputActive || WifiTransfer::active() || DeviceLog::recording() || view == View::Playing || view == View::Failed ||
       AppRuntime::running() || playingMusic || flashlightOn ||
       (view == View::DeviceTools && toolScreen == ToolScreen::Led) ||
       (view == View::MiniGames && miniScreen != MiniScreen::Menu) ||
@@ -6586,6 +6838,7 @@ DeviceLog::Activity logActivity(View currentView) {
     case View::GameList:
     case View::Favorites:
     case View::RecentlyPlayed:
+    case View::GameSearch:
     case View::GameOptions: return Activity::Library;
     case View::Settings: return Activity::Settings;
     case View::AboutMenu:
@@ -6674,43 +6927,167 @@ void drawBootSplash() {
                version, Screen::darkTheme.muted, Screen::black);
 }
 
-// Initialize preferences, GPIO, display, controls, audio, and storage before showing Home.
-void drawWifiTransfer() {
-  const uint16_t accent = Screen::theme.accent;
-  const uint16_t background = Screen::theme.background;
-  drawHeader("WI-FI TRANSFER", "CONNECT YOUR COMPUTER TO THIS WI-FI", accent);
-  Screen::text(12, 57, "NETWORK NAME", Screen::theme.muted, background);
-  Screen::text(12, 72, WifiTransfer::networkName(), Screen::theme.text, background);
-  Screen::text(12, 91, "PASSWORD", Screen::theme.muted, background);
-  const char *password = WifiTransfer::password();
-  char firstLine[33];
-  snprintf(firstLine, sizeof(firstLine), "%.32s", password);
-  Screen::text(12, 106, firstLine, Screen::theme.text, background);
-  if (strlen(password) > 32) Screen::text(12, 118, password + 32, Screen::theme.text, background);
-  Screen::text(12, 143, "OPEN IN YOUR BROWSER", Screen::theme.muted, background);
-  Screen::text(12, 160, WifiTransfer::address(), accent, background, 2);
-  Screen::text(12, 200, "RESTART TO RETURN TO THE LAUNCHER", Screen::theme.text, background);
-  Screen::text(12, 224, "B / MENU: RESTART WHEN IDLE", Screen::theme.muted, background);
+// Keep the upload screen independent of the server so B can return to Home.
+void drawTransferStatus(bool full) {
+  constexpr int center = Screen::width / 2;
+  constexpr int barX = 44;
+  constexpr int barWidth = 232;
+  using Phase = WifiTransfer::UploadPhase;
+  static uint32_t revision = 0;
+  static uint32_t nextDraw = 0;
+  static int lastPercent = -1;
+  static uint32_t lastSeconds = UINT32_MAX;
+  if (!full && int32_t(millis() - nextDraw) < 0) return;
+  const auto upload = WifiTransfer::uploadStatus();
+  const uint32_t now = millis();
+  nextDraw = now + 125;
+  const bool receiving = upload.phase == Phase::Receiving;
+  const bool wifi = WifiTransfer::active();
+  const bool showUpload = wifi && (receiving || (upload.phase != Phase::Idle && now - upload.finishedAt < 5000));
+  const uint32_t shownRevision = showUpload ? upload.revision : 0;
+  const bool repaint = full || revision != shownRevision;
+  revision = shownRevision;
+  const uint16_t bg = Screen::theme.background;
+  const uint16_t accent = homeItemAccent(kTransferMenuItem);
+  if (repaint) {
+    drawHeader("TRANSFER", wifi ? "WI-FI FILE TRANSFER" : "WI-FI OFF", accent);
+    const char *footer = wifi ? "B: HOME   START: STOP WI-FI" : "A: START WI-FI   B: HOME";
+    Screen::text(12, 224, footer, Screen::theme.muted, bg);
+    lastPercent = -1;
+    lastSeconds = UINT32_MAX;
+    if (!wifi) {
+      drawCenteredText(center, 92, "Wi-Fi is off", Screen::theme.text, bg, 2);
+      drawCenteredText(center, 121, "Starting Wi-Fi restarts the console.", Screen::theme.muted, bg);
+    } else if (!showUpload) {
+      Screen::text(12, 57, "NETWORK NAME", Screen::theme.muted, bg);
+      Screen::text(12, 72, WifiTransfer::networkName(), Screen::theme.text, bg);
+      Screen::text(12, 91, "PASSWORD", Screen::theme.muted, bg);
+      const char *password = WifiTransfer::password();
+      char firstLine[33];
+      snprintf(firstLine, sizeof(firstLine), "%.32s", password);
+      Screen::text(12, 106, firstLine, Screen::theme.text, bg);
+      if (strlen(password) > 32) Screen::text(12, 118, password + 32, Screen::theme.text, bg);
+      Screen::text(12, 143, "OPEN IN YOUR BROWSER", Screen::theme.muted, bg);
+      Screen::text(12, 160, WifiTransfer::address(), accent, bg, 2);
+      Screen::text(12, 200, "UPLOADS CAN CONTINUE IN THE BACKGROUND", Screen::theme.muted, bg);
+    } else {
+      const char *title = receiving ? "TRANSFERRING FILE" :
+                          upload.phase == Phase::Complete ? "TRANSFER COMPLETE" : "TRANSFER FAILED";
+      drawCenteredText(center, 77, title, Screen::theme.text, bg, 2);
+      constexpr size_t nameWidth = 48;
+      char visibleName[nameWidth + 1];
+      if (strlen(upload.name) <= nameWidth) strlcpy(visibleName, upload.name, sizeof(visibleName));
+      else snprintf(visibleName, sizeof(visibleName), "%.32s...%s", upload.name, upload.name + strlen(upload.name) - 13);
+      drawCenteredText(center, 106, visibleName, Screen::theme.text, bg);
+      Screen::fill(barX, 128, barWidth, 12, Screen::theme.highlight);
+    }
+  }
+
+  if (!showUpload) return;
+  const int percent = int(uint64_t(upload.written) * 100 / upload.total);
+  const uint32_t seconds = ((receiving ? now : upload.finishedAt) - upload.startedAt) / 1000;
+  if (percent != lastPercent) {
+    const int filled = barWidth * percent / 100;
+    if (filled) Screen::fill(barX, 128, filled, 12, accent);
+  }
+  if (seconds != lastSeconds || percent != lastPercent) {
+    char label[40];
+    snprintf(label, sizeof(label), "%d%%   ELAPSED %lu:%02lu", percent,
+             static_cast<unsigned long>(seconds / 60), static_cast<unsigned long>(seconds % 60));
+    Screen::fill(barX, 153, barWidth, 9, bg);
+    drawCenteredText(center, 153, label, Screen::theme.text, bg);
+  }
+  lastPercent = percent;
+  lastSeconds = seconds;
 }
 
+void drawWifiTransfer() { drawTransferStatus(true); }
+
 void handleWifiTransfer(uint16_t pressed) {
-  if (!WifiTransfer::requestExit(pressed & (GB_PAD_B | kMenuKey))) {
-    static int displayedProgress = -1;
-    // The HTTP task publishes progress and the main loop owns the display.
-    const int percent = WifiTransfer::firmwareProgress();
-    if (percent >= 0) {
-      if (percent != displayedProgress) drawFirmwareInstall(percent, displayedProgress < 0, false);
+  if (pressed & (GB_PAD_B | kMenuKey)) {
+    view = View::SystemMenu;
+    drawSystemMenu(false);
+  } else if (WifiTransfer::active() && (pressed & GB_PAD_START)) {
+    if (WifiTransfer::stopIfIdle()) drawWifiTransfer();
+    else showStatus("Wait for the Wi-Fi transfer to finish.");
+  } else if (!WifiTransfer::active() && (pressed & (GB_PAD_A | GB_PAD_START))) {
+    if (DeviceLog::recording()) {
+      showStatus("Stop the diagnostic log first.");
+    } else if (const char *error = WifiTransfer::schedule(true)) {
+      showStatus(error);
     } else {
-      if (displayedProgress >= 0) drawWifiTransfer();
-      serviceMenuIndicators();
+      restartForConnectivity(true, "", "Restarting for file transfer...");
     }
-    displayedProgress = percent;
-    return;
+  } else {
+    drawTransferStatus(false);
   }
-  showStatus("Restarting...");
-  WifiTransfer::stop();
-  Serial.flush();
-  ESP.restart();
+}
+
+// Only the launcher task draws the update prompt and consumes its controls.
+bool serviceWifiFirmware(uint16_t pressed) {
+  using State = WifiTransfer::FirmwareState;
+  static bool promptVisible = false;
+  static uint32_t promptId = 0;
+  static bool approve = false;
+  static bool temporaryMusicPump = false;
+  static int shownProgress = -1;
+  const auto request = WifiTransfer::firmwareRequest();
+  const State state = request.state;
+  if (state == State::AwaitingApproval) {
+    if (view == View::Playing || hasPausedGame() || AppRuntime::running() || DeviceLog::recording() ||
+        view == View::MusicScreenOff || view == View::Failed ||
+        (view == View::MiniGames && miniScreen != MiniScreen::Menu) ||
+        (view == View::DeviceTools && toolScreen == ToolScreen::Display)) {
+      WifiTransfer::answerFirmwareUpdate(request, false);
+      return false;
+    }
+    if (!promptVisible || promptId != request.id) {
+      Screen::dismissNotification();
+      char name[37];
+      FirmwareUpdate::ImageInfo info;
+      if (!WifiTransfer::firmwareDetails(request, name, sizeof(name), info)) return true;
+      approve = false;
+      promptVisible = true;
+      promptId = request.id;
+      shownProgress = -1;
+      if (!backgroundMusicTask && inMusicApp()) {
+        temporaryMusicPump = true;
+        startBackgroundMusicPump(true);
+      }
+      drawUpdateConfirmation(name, "WI-FI UPDATE REQUEST", info, approve);
+    } else if (pressed & (GB_PAD_B | kMenuKey | GB_PAD_A)) {
+      const bool accepted = approve && !(pressed & (GB_PAD_B | kMenuKey));
+      if (WifiTransfer::answerFirmwareUpdate(request, accepted) && accepted) {
+        stopBackgroundMusicPump();
+        drawFirmwareInstall(0, true, false);
+        shownProgress = 0;
+      }
+    } else if (pressed & (GB_PAD_LEFT | GB_PAD_RIGHT | GB_PAD_UP | GB_PAD_DOWN)) {
+      approve = (pressed & (GB_PAD_RIGHT | GB_PAD_DOWN)) != 0;
+      drawUpdateChoices(approve);
+    }
+    return true;
+  }
+  if (state == State::Installing || state == State::Ready) {
+    const int percent = state == State::Ready ? 100 : std::min(99, WifiTransfer::firmwareProgress());
+    if (percent != shownProgress) drawFirmwareInstall(percent, shownProgress < 0, false);
+    shownProgress = percent;
+    if (state == State::Ready && (pressed & (GB_PAD_A | GB_PAD_START)) && WifiTransfer::claimConsoleRestart()) {
+      WifiTransfer::stop();
+      ESP.restart();
+    }
+    return true;
+  }
+  if (!promptVisible) return false;
+  const bool installFailed = shownProgress >= 0;
+  promptVisible = false;
+  shownProgress = -1;
+  if (temporaryMusicPump) stopBackgroundMusicPump();
+  temporaryMusicPump = false;
+  if (installFailed && !inMusicApp()) startBackgroundMusicPump(false);
+  redrawAfterConsoleSleep();
+  if (installFailed) showStatus("Update failed. Check the browser.");
+  return true;
 }
 
 void drawDoomMenu() {
@@ -6742,6 +7119,9 @@ void handleDoomMenu(uint16_t pressed) {
       showStatus("Copy the IWAD to /doom.");
     } else if (settingsStore.putUChar(kDoomBootKey, doomSelection + 1) != 1) {
       showStatus("Could not start DOOM.");
+    } else if (!WifiTransfer::claimConsoleRestart()) {
+      settingsStore.remove(kDoomBootKey);
+      showStatus("Wait for the Wi-Fi transfer to finish.");
     } else {
       clearMusicSession();
       Serial.flush();
@@ -6782,8 +7162,14 @@ void setup() {
   const bool transferBoot = WifiTransfer::loadSettings(settingsStore) && !bluetoothRecovery;
   const uint8_t doomSlot = settingsStore.getUChar(kDoomBootKey, 0);
   const bool doomBoot = doomSlot && settingsStore.remove(kDoomBootKey) && !transferBoot && !bluetoothRecovery;
-  // Give the radio first access to contiguous internal RAM on launcher boots.
-  if (!transferBoot && !doomBoot) BluetoothControls::begin(settingsStore, bluetoothRecovery);
+  // Give Bluetooth first access to internal RAM on a normal boot. The
+  // launcher still needs access to its saved setting during a Wi-Fi boot.
+  if (!doomBoot) {
+    using Startup = BluetoothControls::Startup;
+    const auto startup = transferBoot ? Startup::Deferred :
+                         bluetoothRecovery ? Startup::Recovery : Startup::Normal;
+    BluetoothControls::begin(settingsStore, startup);
+  }
   loadDeviceSettings();
   const bool displayStarted = Screen::begin();
   uint32_t splashStartedAt = 0;
@@ -6801,22 +7187,14 @@ void setup() {
   }
   const char *transferError = nullptr;
   bool sdBusStarted = false;
-  // The transfer server owns the card until reboot. Skip audio and library startup on this boot.
+  // Start the requested hotspot before allocating audio and indexing the library.
   if (transferBoot) {
     sdBusStarted = sdSpi.begin(kSdSck, kSdMiso, kSdMosi, kSdCs);
     sdReady = sdBusStarted && mountCard();
     transferError = displayStarted ? WifiTransfer::begin(wifiUploadDestination, sdReady)
                                    : "Wi-Fi transfer needs a display.";
-    if (!transferError) {
-      UsbControls::begin();
-      view = View::WifiTransfer;
-      drawWifiTransfer();
-      writeFlashlightLed({});
-      FirmwareUpdate::verifyBoot(settingsStarted && psramFound());
-      Serial.println("Wi-Fi file transfer ready at http://192.168.4.1");
-      return;
-    }
-    BluetoothControls::begin(settingsStore);
+    if (transferError) BluetoothControls::begin(settingsStore);
+    else Serial.println("Wi-Fi file transfer ready at http://192.168.4.1");
   }
   UsbControls::begin();
   const char *doomError = nullptr;
@@ -6839,7 +7217,7 @@ void setup() {
   if (doomBoot) BluetoothControls::begin(settingsStore);
   if (soundEnabled && !ensureAudioHardware()) {
     soundEnabled = false;
-    saveDeviceSettings();
+    if (!WifiTransfer::active()) saveDeviceSettings();
   }
 
   if (sdBusStarted || sdSpi.begin(kSdSck, kSdMiso, kSdMosi, kSdCs)) {
@@ -6856,12 +7234,60 @@ void setup() {
       delay(kBootSplashMinMs - visibleMs);
     }
   }
-  drawSystemMenu(true);
+  if (WifiTransfer::active()) {
+    systemSelection = kTransferMenuItem;
+    view = View::WifiTransfer;
+    drawWifiTransfer();
+  } else {
+    drawSystemMenu(true);
+  }
   if (transferError) showStatus(transferError);
   if (doomError) showStatus(doomError);
   writeFlashlightLed({});
   lastConsoleActivityAt = millis();
-  FirmwareUpdate::verifyBoot(settingsStarted && displayStarted && psramFound());
+  const bool healthyBoot = settingsStarted && displayStarted && psramFound();
+  FirmwareUpdate::verifyBoot(healthyBoot);
+  firmwareUpdated = healthyBoot && FirmwareUpdate::updateNoticePending();
+  if (firmwareUpdated) drawFirmwareUpdated();
+}
+
+bool showsMenuNotifications() {
+  return view != View::Playing && view != View::MusicScreenOff &&
+         !(view == View::MiniGames && miniScreen != MiniScreen::Menu) &&
+         !(view == View::Applications && AppRuntime::running()) &&
+         !(view == View::DeviceTools && toolScreen == ToolScreen::Display);
+}
+
+void serviceConnectivityNotices(bool visible) {
+  using Bluetooth = BluetoothControls::ConnectionEvent;
+  for (auto notice = BluetoothControls::takeConnectionNotice(); notice.event != Bluetooth::None;
+       notice = BluetoothControls::takeConnectionNotice()) {
+    if (!visible) continue;
+    if (notice.event == Bluetooth::TurnedOff) {
+      Screen::postNotification("Bluetooth turned off");
+      continue;
+    }
+    const char *action = notice.event == Bluetooth::Disconnected ? "disconnected" :
+                         notice.event == Bluetooth::Reconnected ? "reconnected" : "connected";
+    char message[64];
+    snprintf(message, sizeof(message), "Bluetooth %s: %s", action,
+             notice.name[0] ? notice.name : "Controller");
+    Screen::postNotification(message);
+  }
+
+  using Hotspot = WifiTransfer::HotspotEvent;
+  for (auto event = WifiTransfer::takeHotspotEvent(); event != Hotspot::None;
+       event = WifiTransfer::takeHotspotEvent()) {
+    if (!visible) continue;
+    switch (event) {
+      case Hotspot::ClientConnected: Screen::postNotification("Device connected to Wi-Fi hotspot"); break;
+      case Hotspot::ClientDisconnected: Screen::postNotification("Device disconnected from Wi-Fi hotspot"); break;
+      case Hotspot::TurnedOff: Screen::postNotification("Wi-Fi turned off"); break;
+      case Hotspot::None: break;
+    }
+  }
+  if (visible) Screen::serviceNotifications(millis());
+  else Screen::dismissNotification();
 }
 
 // Debounce and dispatch controls, advance emulation or app state, then service shared device work.
@@ -6870,6 +7296,14 @@ void loop() {
     DoomLauncher::tick();
     return;
   }
+  WifiTransfer::serviceUploads();
+  const auto wifiExit = WifiTransfer::pollExit();
+  if (wifiExit == WifiTransfer::Exit::Restart) {
+    WifiTransfer::stop();
+    ESP.restart();
+    return;
+  }
+  if (wifiExit == WifiTransfer::Exit::Stop && view == View::WifiTransfer) drawWifiTransfer();
   static uint16_t previousRaw = 0;
   static uint16_t debounced = 0;
   static uint32_t lastButtonChange = 0;
@@ -6888,7 +7322,11 @@ void loop() {
   }
   uint16_t held = debounced;
   if (consoleWakePinsAvailable() && sleepChord.update(raw, now, held, pressed)) {
-    if (view == View::WifiTransfer) return;
+    if (firmwareUpdated) return;
+    if (WifiTransfer::active()) {
+      if (WifiTransfer::firmwareRequest().state == WifiTransfer::FirmwareState::Idle) sleepConsole(false);
+      return;
+    }
     appToneFrames = 0;
     sleepConsole(false);
     lastConsoleActivityAt = millis();
@@ -6897,6 +7335,7 @@ void loop() {
   const uint16_t physicalPressed = pressed;
   const ControllerInput usb = UsbControls::takeInput();
   BluetoothControls::service();
+  const bool noticeInMenu = showsMenuNotifications();
   const ControllerInput ble = BluetoothControls::takeInput();
   const uint16_t externalHeld = usb.held | ble.held;
   const uint16_t externalPressed = usb.pressed | ble.pressed;
@@ -6912,7 +7351,7 @@ void loop() {
     if (key == "log"[logCommand]) {
       if (++logCommand == 3) {
         logCommand = 0;
-        if (view != View::WifiTransfer) DeviceLog::requestSerial(sdReady);
+        if (WifiTransfer::firmwareRequest().state == WifiTransfer::FirmwareState::Idle) DeviceLog::requestSerial(sdReady);
       }
       continue;
     }
@@ -6926,10 +7365,27 @@ void loop() {
     }
   }
 
+  if (firmwareUpdated) {
+    serviceConnectivityNotices(false);
+    if (pressed & GB_PAD_A) {
+      if (!FirmwareUpdate::acknowledgeUpdate()) Serial.println("Firmware: could not clear the update notice.");
+      firmwareUpdated = false;
+      redrawAfterConsoleSleep();
+    }
+    delay(1);
+    return;
+  }
+
+  if (serviceWifiFirmware(pressed)) {
+    serviceConnectivityNotices(false);
+    delay(1);
+    return;
+  }
+
   // A new control action takes priority over a held list direction.
   const bool scrollAllowed = !rescan && !(pressed & ~kListScrollButtons) &&
                              ((view == View::SystemMenu && homeStyle == HomeStyle::List) ||
-                              (isGameListView() && visibleGames().size() > 1) ||
+                              (isGameListView() && visibleGameCount() > 1) ||
                               (view == View::Music && musicEntryCount() > 1) ||
                               (view == View::Photos && PhotoViewer::canRepeatScroll()) ||
                               (view == View::Update && !updateConfirm && updateImages.size() > 1) ||
@@ -6971,6 +7427,9 @@ void loop() {
         } else if (systemSelection == kPhotosMenuItem) {
           view = View::Photos;
           PhotoViewer::open(sdReady);
+        } else if (systemSelection == kTransferMenuItem) {
+          view = View::WifiTransfer;
+          drawWifiTransfer();
         } else if (systemSelection == kDoomMenuItem) {
           view = View::DoomMenu;
           drawDoomMenu();
@@ -6979,6 +7438,7 @@ void loop() {
           drawGameList(true);
         } else {
           selectedSystem = static_cast<System>(systemSelection);
+          clearGameSearch();
           view = View::GameList;
           drawGameList(true);
         }
@@ -7027,33 +7487,53 @@ void loop() {
     case View::GameList:
     case View::Favorites:
     case View::RecentlyPlayed: {
-      const auto &games = visibleGames();
-      const int count = int(games.size());
+      const int count = visibleGameCount();
       int &selection = visibleGameSelection();
+      const bool consoleLibrary = view == View::GameList;
       if (rescan || (pressed & GB_PAD_SELECT)) {
         if (musicPlayer.isOpen()) clearMusicSession();
         scanCard();
         drawGameList(true);
       } else if (pressed & GB_PAD_B) {
+        if (gameSearchActive()) {
+          clearGameSearch();
+          drawGameList(true);
+          break;
+        }
         systemSelection = view == View::Favorites ? kFavoritesMenuItem :
                           view == View::RecentlyPlayed ? kRecentMenuItem : int(selectedSystem);
+        clearGameSearch();
         view = View::SystemMenu;
         drawSystemMenu(true);
+      } else if (consoleLibrary && ((pressed & GB_PAD_LEFT) ||
+                                    (gameSearchFocused && (pressed & (GB_PAD_A | GB_PAD_START))))) {
+        GameCover::cancel();
+        openTextEditor(gameSearchQuery);
+        view = View::GameSearch;
+        drawGameSearch();
       } else if (pressed & kMenuKey) {
-        if (count) openGameOptions(games[selection]);
+        if (count && !(consoleLibrary && gameSearchFocused)) openGameOptions(visibleGameAt(selection));
         else showStatus("Highlight a game first.");
-      } else if (count && (pressed & GB_PAD_RIGHT)) {
-        if (toggleFavorite(games[selection])) {
+      } else if (count && (pressed & GB_PAD_RIGHT) && !(consoleLibrary && gameSearchFocused)) {
+        if (toggleFavorite(visibleGameAt(selection))) {
           drawGameList(false);
         } else {
           showStatus("Could not update favorites.");
         }
       } else if (count && (pressed & kListScrollButtons)) {
         const int previous = selection;
-        selection = (selection + ((pressed & GB_PAD_UP) ? count - 1 : 1)) % count;
-        drawGameList(true, previous);
+        const bool up = pressed & GB_PAD_UP;
+        const int next = selection + (up ? -1 : 1);
+        if (consoleLibrary && (gameSearchFocused || next < 0 || next >= count)) {
+          if (gameSearchFocused) selection = up ? count - 1 : 0;
+          gameSearchFocused = !gameSearchFocused;
+          drawGameList(true);
+        } else {
+          selection = (next + count) % count;
+          drawGameList(true, previous);
+        }
       } else if (count && (pressed & (GB_PAD_A | GB_PAD_START))) {
-        if (selectGameByPath(games[selection])) {
+        if (selectGameByPath(visibleGameAt(selection))) {
           releaseMusicAudio();
           startGame();
         } else {
@@ -7063,6 +7543,10 @@ void loop() {
       delay(1);
       break;
     }
+    case View::GameSearch:
+      handleGameSearch(pressed);
+      delay(1);
+      break;
     case View::GameOptions:
       handleGameOptions(pressed);
       delay(1);
@@ -7078,7 +7562,7 @@ void loop() {
     case View::WifiTransfer:
       handleWifiTransfer(pressed);
       delay(1);
-      return;
+      break;
     case View::DeviceTools:
       handleDeviceTools(pressed, held | serialHeld);
       delay(1);
@@ -7289,6 +7773,7 @@ void loop() {
   if (view == View::Photos) PhotoViewer::service(controlsActive, musicKeepsCardBusy());
   serviceFlashlight();
   serviceMenuIndicators();
+  serviceConnectivityNotices(noticeInMenu && showsMenuNotifications());
   serviceDeviceLog();
   serviceAutoSleep(raw || externalHeld || pressed || rescan);
 }

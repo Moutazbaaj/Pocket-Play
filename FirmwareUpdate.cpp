@@ -2,6 +2,7 @@
 #include "Pins.h"
 
 #include <Arduino.h>
+#include <Preferences.h>
 #include <SD.h>
 #include <algorithm>
 #include <cstring>
@@ -13,11 +14,16 @@
 #include <esp_image_format.h>
 #include <esp_ota_ops.h>
 
+#ifndef POCKETPLAY_BUILD_ID
+#define POCKETPLAY_BUILD_ID __DATE__ " " __TIME__
+#endif
+
 namespace {
-// The linker places this directly after esp_app_desc_t in the first image segment.
-// Include wiring so hardware builds with different Pins.h values cannot cross-update.
-[[gnu::used, gnu::section(".rodata_custom_desc")]]
-const uint8_t boardId[] = {
+constexpr char kMetadataMagic[] = "PPMETA1";
+constexpr char kNoticeNamespace[] = "pp-firmware";
+constexpr char kNoticeKey[] = "updateNotice";
+
+constexpr uint8_t kBoardId[] = {
   'P', 'O', 'C', 'K', 'E', 'T', 'P', 'L', 'A', 'Y', '-', 'S', '3', 1,
   uint8_t(kTftSck), uint8_t(kTftMosi), uint8_t(kTftCs), uint8_t(kTftDc),
   uint8_t(kTftReset), uint8_t(kTftBacklight), kTftMadctl, uint8_t(kFlashlightRgbPin),
@@ -27,9 +33,38 @@ const uint8_t boardId[] = {
   uint8_t(kL), uint8_t(kR), uint8_t(kBatterySense),
   uint8_t(kAudioBclk), uint8_t(kAudioLrclk), uint8_t(kAudioData),
 };
+
+struct ImageDescriptor {
+  uint8_t boardId[sizeof(kBoardId)];
+  char metadataMagic[sizeof(kMetadataMagic)];
+  char version[16];
+  char buildId[25];
+  char builtAt[21];
+  char arduinoCore[12];
+};
+
+template <size_t Size>
+constexpr void writeText(char (&target)[Size], const char *value) {
+  for (size_t i = 0; i + 1 < Size && value[i]; ++i) target[i] = value[i];
+}
+
+// Keep the original wiring signature first so previous Pocket Play installers can read it.
+// The versioned metadata follows it in the first image segment, after esp_app_desc_t.
+[[gnu::used, gnu::section(".rodata_custom_desc")]]
+const ImageDescriptor imageDescriptor = []() constexpr {
+  ImageDescriptor descriptor{};
+  for (size_t i = 0; i < sizeof(kBoardId); ++i) descriptor.boardId[i] = kBoardId[i];
+  writeText(descriptor.metadataMagic, kMetadataMagic);
+  writeText(descriptor.version, POCKETPLAY_VERSION);
+  writeText(descriptor.buildId, POCKETPLAY_BUILD_ID);
+  writeText(descriptor.builtAt, __DATE__ " " __TIME__);
+  writeText(descriptor.arduinoCore, ESP_ARDUINO_VERSION_STR);
+  return descriptor;
+}();
 constexpr size_t kAppOffset = sizeof(esp_image_header_t) + sizeof(esp_image_segment_header_t);
 constexpr size_t kBoardOffset = kAppOffset + sizeof(esp_app_desc_t);
-constexpr size_t kPrefixBytes = kBoardOffset + sizeof(boardId);
+constexpr size_t kMetadataOffset = kBoardOffset + offsetof(ImageDescriptor, metadataMagic);
+static_assert(kBoardOffset + sizeof(ImageDescriptor) <= FirmwareUpdate::previewBytes);
 constexpr size_t kSdBufferBytes = 4096;
 
 const esp_partition_t *targetPartition() {
@@ -53,15 +88,46 @@ bool matchesBoard(const uint8_t *prefix, size_t length) {
   if (image.magic != ESP_IMAGE_HEADER_MAGIC || image.chip_id != ESP_CHIP_ID_ESP32S3 ||
       image.segment_count == 0 || image.segment_count > ESP_IMAGE_MAX_SEGMENTS ||
       image.hash_appended != 1 || appMagic != ESP_APP_DESC_MAGIC_WORD ||
-      segment.data_len < sizeof(esp_app_desc_t) + sizeof(boardId) ||
+      segment.data_len < sizeof(esp_app_desc_t) + sizeof(imageDescriptor.boardId) ||
       segment.data_len > length - kAppOffset) {
     return false;
   }
-  const volatile uint8_t *installed = boardId;  // Keep the embedded descriptor in the linked image.
-  for (size_t i = 0; i < sizeof(boardId); ++i) {
+  const volatile uint8_t *installed = imageDescriptor.boardId;  // Keep the embedded descriptor in the linked image.
+  for (size_t i = 0; i < sizeof(imageDescriptor.boardId); ++i) {
     if (prefix[kBoardOffset + i] != installed[i]) return false;
   }
   return true;
+}
+
+template <size_t Out, size_t In>
+void copyImageText(char (&out)[Out], const char (&input)[In]) {
+  const size_t count = std::min(strnlen(input, In), Out - 1);
+  for (size_t i = 0; i < count; ++i) {
+    out[i] = input[i] >= ' ' && input[i] <= '~' ? input[i] : '?';
+  }
+  out[count] = '\0';
+}
+
+bool readSdImage(void *context, uint8_t *destination, size_t count) {
+  auto &file = *static_cast<File *>(context);
+  const bool read = file.read(destination, count) == count;
+  if (read) delay(1);
+  return read;
+}
+
+struct UpdateNotice {
+  uint8_t digest[sizeof(esp_app_desc_t::app_elf_sha256)];
+  uint32_t address;
+};
+
+void rememberUpdate(const esp_app_desc_t &app, const esp_partition_t &partition) {
+  UpdateNotice record{{}, partition.address};
+  memcpy(record.digest, app.app_elf_sha256, sizeof(record.digest));
+  Preferences notice;
+  if (!notice.begin(kNoticeNamespace, false) ||
+      notice.putBytes(kNoticeKey, &record, sizeof(record)) != sizeof(record)) {
+    Serial.println("Firmware: could not save the update notice.");
+  }
 }
 }
 
@@ -77,20 +143,58 @@ size_t FirmwareUpdate::capacity() {
   return target ? target->size : 0;
 }
 
-FirmwareUpdate::Result FirmwareUpdate::install(size_t length, uint8_t *buffer, size_t bufferSize,
+const char *FirmwareUpdate::buildId() { return imageDescriptor.buildId; }
+const char *FirmwareUpdate::buildDate() { return imageDescriptor.builtAt; }
+
+FirmwareUpdate::Result FirmwareUpdate::previewImage(size_t length, Receive receive, void *context,
+                                                    ImagePreview &preview) {
+  const size_t maxBytes = capacity();
+  if (!maxBytes) return Result::Unavailable;
+  if (length > maxBytes) return Result::TooLarge;
+  if (length < previewBytes) return Result::WrongImage;
+  if (!receive(context, preview.prefix, previewBytes)) return Result::Interrupted;
+  if (!matchesBoard(preview.prefix, length)) return Result::WrongImage;
+
+  preview.info = {};
+  preview.info.size = length;
+  esp_app_desc_t app;
+  memcpy(&app, preview.prefix + kAppOffset, sizeof(app));
+  copyImageText(preview.info.idfVersion, app.idf_ver);
+  esp_image_segment_header_t segment;
+  memcpy(&segment, preview.prefix + sizeof(esp_image_header_t), sizeof(segment));
+  if (segment.data_len >= sizeof(app) + sizeof(ImageDescriptor) &&
+      memcmp(preview.prefix + kMetadataOffset, kMetadataMagic, sizeof(kMetadataMagic)) == 0) {
+    ImageDescriptor descriptor;
+    memcpy(&descriptor, preview.prefix + kBoardOffset, sizeof(descriptor));
+    copyImageText(preview.info.version, descriptor.version);
+    copyImageText(preview.info.buildId, descriptor.buildId);
+    copyImageText(preview.info.builtAt, descriptor.builtAt);
+    copyImageText(preview.info.arduinoCore, descriptor.arduinoCore);
+  }
+  return Result::Ready;
+}
+
+FirmwareUpdate::Result FirmwareUpdate::previewFromSd(const char *path, ImagePreview &preview) {
+  if (!supportedName(path)) return Result::WrongImage;
+  File file = SD.open(path, FILE_READ);
+  if (!file || file.isDirectory()) return Result::Interrupted;
+  return previewImage(file.size(), readSdImage, &file, preview);
+}
+
+// The source is positioned just after the same header the user reviewed.
+FirmwareUpdate::Result FirmwareUpdate::install(const ImagePreview &preview, uint8_t *buffer, size_t bufferSize,
                                                Receive receive, void *context, Progress progress) {
   const esp_partition_t *target = targetPartition();
-  if (!target || bufferSize < kPrefixBytes) return Result::Unavailable;
+  const size_t length = preview.info.size;
+  if (!target || !bufferSize) return Result::Unavailable;
   if (length > target->size) return Result::TooLarge;
-  if (length < kPrefixBytes) return Result::WrongImage;
-  if (!receive(context, buffer, kPrefixBytes)) return Result::Interrupted;
-  if (!matchesBoard(buffer, length)) return Result::WrongImage;
+  if (length < previewBytes || !matchesBoard(preview.prefix, length)) return Result::WrongImage;
 
   esp_ota_handle_t handle;
   if (esp_ota_begin(target, OTA_WITH_SEQUENTIAL_WRITES, &handle) != ESP_OK) return Result::FlashError;
-  esp_err_t error = esp_ota_write(handle, buffer, kPrefixBytes);
+  esp_err_t error = esp_ota_write(handle, preview.prefix, previewBytes);
   int reportedPercent = 0;
-  for (size_t written = kPrefixBytes; written < length && error == ESP_OK;) {
+  for (size_t written = previewBytes; written < length && error == ESP_OK;) {
     const size_t count = std::min(bufferSize, length - written);
     if (!receive(context, buffer, count)) {
       esp_ota_abort(handle);
@@ -118,23 +222,23 @@ FirmwareUpdate::Result FirmwareUpdate::install(size_t length, uint8_t *buffer, s
     return Result::WrongImage;
   }
   if (esp_ota_set_boot_partition(target) != ESP_OK) return Result::FlashError;
+  esp_app_desc_t staged;
+  if (esp_ota_get_partition_description(target, &staged) == ESP_OK) rememberUpdate(staged, *target);
   progress(100);
   return Result::Ready;
 }
 
-FirmwareUpdate::Result FirmwareUpdate::installFromSd(const char *path, Progress progress) {
+FirmwareUpdate::Result FirmwareUpdate::installFromSd(const char *path, const ImagePreview &preview,
+                                                     Progress progress) {
   if (!supportedName(path)) return Result::WrongImage;
   File file = SD.open(path, FILE_READ);
   if (!file || file.isDirectory()) return Result::Interrupted;
   const auto buffer = std::unique_ptr<uint8_t[]>(new (std::nothrow) uint8_t[kSdBufferBytes]);
   if (!buffer) return Result::Unavailable;
-  return install(file.size(), buffer.get(), kSdBufferBytes,
-                 [](void *context, uint8_t *destination, size_t count) {
-                   auto &input = *static_cast<File *>(context);
-                   const bool read = input.read(destination, count) == count;
-                   if (read) delay(1);
-                   return read;
-                 }, &file, progress);
+  if (file.size() != preview.info.size) return Result::WrongImage;
+  if (!readSdImage(&file, buffer.get(), previewBytes)) return Result::Interrupted;
+  if (memcmp(preview.prefix, buffer.get(), previewBytes) != 0) return Result::WrongImage;
+  return install(preview, buffer.get(), kSdBufferBytes, readSdImage, &file, progress);
 }
 
 #if CONFIG_APP_ROLLBACK_ENABLE
@@ -150,4 +254,25 @@ void FirmwareUpdate::verifyBoot(bool healthy) {
   const esp_err_t result = healthy ? esp_ota_mark_app_valid_cancel_rollback()
                                   : esp_ota_mark_app_invalid_rollback_and_reboot();
   if (result != ESP_OK) Serial.printf("Firmware verification: %s\n", esp_err_to_name(result));
+  else if (healthy) rememberUpdate(*esp_app_get_description(), *running);
+}
+
+bool FirmwareUpdate::updateNoticePending() {
+  const auto *running = esp_ota_get_running_partition();
+  esp_ota_img_states_t state;
+  if (!running || (esp_ota_get_state_partition(running, &state) == ESP_OK &&
+                   (state == ESP_OTA_IMG_PENDING_VERIFY || state == ESP_OTA_IMG_INVALID ||
+                    state == ESP_OTA_IMG_ABORTED))) return false;
+  Preferences notice;
+  UpdateNotice record;
+  if (!notice.begin(kNoticeNamespace, false) ||
+      notice.getBytesLength(kNoticeKey) != sizeof(record) ||
+      notice.getBytes(kNoticeKey, &record, sizeof(record)) != sizeof(record)) return false;
+  return record.address == running->address &&
+         memcmp(record.digest, esp_app_get_description()->app_elf_sha256, sizeof(record.digest)) == 0;
+}
+
+bool FirmwareUpdate::acknowledgeUpdate() {
+  Preferences notice;
+  return notice.begin(kNoticeNamespace, false) && notice.remove(kNoticeKey);
 }

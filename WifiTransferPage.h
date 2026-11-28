@@ -77,7 +77,7 @@ let queue = [], token = '', busy = false, cardReady = false, otaStatus = '';
 
 function refreshButtons() {
   upload.disabled = busy || !token || !cardReady || !queue.length;
-  restart.disabled = busy || !token;
+  restart.disabled = busy || !token || otaStatus !== 'staged';
   files.disabled = busy || !cardReady;
   appPackage.disabled = busy || !token || !cardReady;
   installApp.disabled = saveApp.disabled = appPackage.disabled || !appPackage.files.length;
@@ -185,7 +185,7 @@ async function transferFirmware(toCard) {
   refreshButtons();
   firmwareProgress.value = 0;
   firmwareProgress.hidden = false;
-  firmwareResult.textContent = toCard ? 'Saving firmware to microSD…' : 'Uploading and checking firmware…';
+  firmwareResult.textContent = toCard ? 'Saving firmware to microSD…' : 'Review the firmware details on Pocket Play and confirm Yes within 30 seconds.';
   try {
     const message = await sendFile(file, toCard ? '/upload' : '/firmware', firmwareProgress);
     firmwareResult.textContent = toCard ? 'Saved to ' + message + '. Install from About → Update Software.' : message;

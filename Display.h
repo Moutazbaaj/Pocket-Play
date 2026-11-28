@@ -54,6 +54,11 @@ void marqueeText(int x, int y, int w, const char *value, int offset, uint16_t fg
                  TextFont font = TextFont::Standard);
 // Transfer a contiguous RGB565 rectangle to the screen.
 void drawRgb565(const uint16_t *pixels, int x, int y, int w, int h);
+// Keep notification drawing on the menu display owner. Disable before handing off to an emulator.
+void setMenuNotifications(bool enabled);
+void postNotification(const char *message);
+void dismissNotification();
+void serviceNotifications(uint32_t now);
 // Draw 160 by 144 RGB565 output from the GB and GBC core.
 void drawGameFrame(const void *pixels, GbScale scale);
 // Draw an indexed or RGB565 cartridge frame and report whether the transfer completed.

@@ -2,6 +2,7 @@
 #include "AppPackage.h"
 #include "src/lua/lua.hpp"
 
+#include <Arduino.h>
 #include <SD.h>
 #include <algorithm>
 #include <cstring>
@@ -14,6 +15,7 @@ constexpr int hookInterval = 1000;
 constexpr int maxHooks = 60;
 constexpr int maxDrawPixels = AppSdk::width * AppSdk::height + 12000;
 constexpr int maxDrawCalls = 96;
+constexpr int maxExtendedTransfers = 384;
 lua_State *vm = nullptr;
 enum class Callback { Init, Update, Draw };
 int callbacks[3];
@@ -21,12 +23,16 @@ AppPackage::Info appInfo;
 AppSdk::PlayTone playTone = nullptr;
 size_t allocated = 0;
 uint32_t lastFrame = 0;
+uint32_t appStarted = 0;
 uint32_t callStarted = 0;
 uint32_t lastSave = 0;
 uint16_t pendingButtons = 0;
+uint16_t pendingReleases = 0;
+uint16_t previousHeld = 0;
 int hooks = 0;
 int drawPixels = 0;
 int drawCalls = 0;
+int extendedTransfers = 0;
 bool savedThisRun = false;
 bool accessedStorage = false;
 char failure[128]{};
@@ -114,6 +120,114 @@ int sprite(lua_State *lua) {
   return 0;
 }
 
+// Cap the internal SPI transactions that one higher-level drawing call can issue.
+void chargeTransfers(lua_State *lua, int transfers) {
+  if ((extendedTransfers += transfers) > maxExtendedTransfers) {
+    luaL_error(lua, "App exceeded its extended drawing budget");
+  }
+}
+
+int rectangle(lua_State *lua) {
+  const int x = number(lua, 1, -AppSdk::width, AppSdk::width);
+  const int y = number(lua, 2, -AppSdk::height, AppSdk::height);
+  const int w = number(lua, 3, 1, AppSdk::width);
+  const int h = number(lua, 4, 1, AppSdk::height);
+  const int color = number(lua, 5, 0, 65535);
+  chargeDraw(lua, 2 * (w + h));
+  chargeTransfers(lua, 4);
+  AppSdk::rect(x, y, w, h, color);
+  return 0;
+}
+
+int line(lua_State *lua) {
+  const int x1 = number(lua, 1, 0, AppSdk::width - 1);
+  const int y1 = number(lua, 2, 0, AppSdk::height - 1);
+  const int x2 = number(lua, 3, 0, AppSdk::width - 1);
+  const int y2 = number(lua, 4, 0, AppSdk::height - 1);
+  const int color = number(lua, 5, 0, 65535);
+  const int pixels = std::max(abs(x2 - x1), abs(y2 - y1)) + 1;
+  chargeDraw(lua, pixels);
+  chargeTransfers(lua, x1 == x2 || y1 == y2 ? 1 : pixels);
+  AppSdk::line(x1, y1, x2, y2, color);
+  return 0;
+}
+
+int textWidth(lua_State *lua) {
+  size_t length = 0;
+  luaL_checklstring(lua, 1, &length);
+  luaL_argcheck(lua, length <= 40, 1, "text must be 40 bytes or less");
+  const int scale = lua_isnoneornil(lua, 2) ? 1 : number(lua, 2, 1, 3);
+  lua_pushinteger(lua, length * 8 * scale);
+  return 1;
+}
+
+int ticks(lua_State *lua) {
+  lua_pushinteger(lua, lua_Integer(uint32_t(millis() - appStarted) & 0x7FFFFFFF));
+  return 1;
+}
+
+int blit(lua_State *lua) {
+  const int w = number(lua, 3, 1, 64);
+  const int h = number(lua, 4, 1, 64);
+  const int x = number(lua, 1, -w, AppSdk::width);
+  const int y = number(lua, 2, -h, AppSdk::height);
+  size_t length = 0;
+  const auto *pixels = reinterpret_cast<const uint8_t *>(luaL_checklstring(lua, 5, &length));
+  luaL_argcheck(lua, length == size_t(w * h), 5, "expected one palette index per pixel");
+  size_t paletteBytes = 0;
+  const auto *palette = reinterpret_cast<const uint8_t *>(luaL_checklstring(lua, 6, &paletteBytes));
+  luaL_argcheck(lua, paletteBytes >= 2 && paletteBytes <= 512 && !(paletteBytes & 1), 6,
+                "expected packed RGB565 palette");
+  const int colors = paletteBytes / 2;
+  const int transparent = lua_isnoneornil(lua, 7) ? -1 : number(lua, 7, 0, colors - 1);
+  const bool flipX = lua_toboolean(lua, 8);
+  const bool flipY = lua_toboolean(lua, 9);
+  luaL_argcheck(lua, *std::max_element(pixels, pixels + length) < colors, 5, "palette index out of range");
+
+  const int left = std::max(0, -x);
+  const int right = std::min(w, AppSdk::width - x);
+  const int top = std::max(0, -y);
+  const int bottom = std::min(h, AppSdk::height - y);
+  chargeDraw(lua, w * h);
+  if (left >= right || top >= bottom) return 0;
+
+  auto indexAt = [&](int column, int row) {
+    return pixels[(flipY ? h - 1 - row : row) * w + (flipX ? w - 1 - column : column)];
+  };
+  int transfers = 0;
+  for (int j = top; j < bottom; ++j) {
+    bool inSpan = false;
+    for (int i = left; i < right; ++i) {
+      const bool opaque = indexAt(i, j) != transparent;
+      if (opaque && !inSpan) ++transfers;
+      inSpan = opaque;
+    }
+  }
+  chargeTransfers(lua, transfers);
+
+  alignas(4) uint16_t row[64];
+  for (int j = top; j < bottom; ++j) {
+    int start = left;
+    int count = 0;
+    for (int i = left; i < right; ++i) {
+      const int index = indexAt(i, j);
+      if (index == transparent) {
+        if (count) AppSdk::sprite(x + start, y + j, count, 1, row);
+        count = 0;
+      } else {
+        if (!count) start = i;
+        row[count++] = uint16_t(palette[index * 2]) | (uint16_t(palette[index * 2 + 1]) << 8);
+      }
+    }
+    if (count) AppSdk::sprite(x + start, y + j, count, 1, row);
+  }
+  return 0;
+}
+
+size_t saveLimit() {
+  return appInfo.sdkVersion == 1 ? AppPackage::maxLegacySave : AppPackage::maxSave;
+}
+
 int tone(lua_State *lua) {
   const int frequency = number(lua, 1, 80, 4000);
   const int duration = number(lua, 2, 10, 250);
@@ -124,7 +238,7 @@ int tone(lua_State *lua) {
 int save(lua_State *lua) {
   size_t length = 0;
   const char *data = luaL_checklstring(lua, 1, &length);
-  luaL_argcheck(lua, length <= AppPackage::maxSave, 1, "save must be 256 bytes or less");
+  luaL_argcheck(lua, length <= saveLimit(), 1, "save exceeds the package SDK limit");
   const uint32_t now = millis();
   const bool allowed = !accessedStorage && (!savedThisRun || now - lastSave >= 1000);
   accessedStorage = true;
@@ -138,7 +252,7 @@ int save(lua_State *lua) {
 
 int load(lua_State *lua) {
   char data[AppPackage::maxSave];
-  const int length = accessedStorage ? -1 : AppPackage::load(appInfo.id, data);
+  const int length = accessedStorage ? -1 : AppPackage::load(appInfo.id, data, saveLimit());
   accessedStorage = true;
   if (length < 0) lua_pushnil(lua);
   else lua_pushlstring(lua, data, length);
@@ -162,8 +276,17 @@ int openApi(lua_State *lua) {
     {"tone", tone}, {"save", save}, {"load", load}, {nullptr, nullptr},
   };
   luaL_newlib(lua, api);
+  if (appInfo.sdkVersion >= 2) {
+    constexpr luaL_Reg drawing[] = {
+      {"line", line}, {"rect", rectangle}, {"blit", blit}, {"textWidth", textWidth}, {"ticks", ticks},
+      {nullptr, nullptr},
+    };
+    luaL_setfuncs(lua, drawing, 0);
+  }
+  lua_pushinteger(lua, appInfo.sdkVersion);
+  lua_setfield(lua, -2, "SDK");
   constexpr struct { const char *key; int value; } constants[] = {
-    {"SDK", AppSdk::version}, {"WIDTH", AppSdk::width}, {"HEIGHT", AppSdk::height},
+    {"WIDTH", AppSdk::width}, {"HEIGHT", AppSdk::height},
     {"UP", AppSdk::Up}, {"DOWN", AppSdk::Down}, {"LEFT", AppSdk::Left}, {"RIGHT", AppSdk::Right},
     {"A", AppSdk::A}, {"B", AppSdk::B}, {"START", AppSdk::Start}, {"SELECT", AppSdk::Select},
     {"L", AppSdk::L}, {"R", AppSdk::R},
@@ -185,7 +308,7 @@ bool check(int status) {
 }
 
 bool call(int args) {
-  hooks = drawPixels = drawCalls = 0;
+  hooks = drawPixels = drawCalls = extendedTransfers = 0;
   accessedStorage = false;
   callStarted = millis();
   lua_sethook(vm, limitExecution, LUA_MASKCOUNT, hookInterval);
@@ -272,7 +395,8 @@ bool AppRuntime::start(const char *path, AppSdk::PlayTone toneOutput) {
   }
   playTone = toneOutput;
   savedThisRun = false;
-  pendingButtons = 0;
+  pendingButtons = pendingReleases = previousHeld = 0;
+  appStarted = millis();
   lua_pushcfunction(vm, openApi);
   if (!call(0) || !loadScript(path)) {
     stop();
@@ -291,16 +415,20 @@ bool AppRuntime::running() { return vm != nullptr; }
 
 bool AppRuntime::tick(uint32_t now, AppSdk::Input input) {
   pendingButtons |= input.pressed;
+  pendingReleases |= previousHeld & ~input.held;
+  previousHeld = input.held;
   const uint32_t elapsed = now - lastFrame;
   if (elapsed < frameInterval) return true;
   lastFrame = now;
   const uint16_t pressed = pendingButtons;
-  pendingButtons = 0;
+  const uint16_t released = pendingReleases;
+  pendingButtons = pendingReleases = 0;
   if (pushCallback(Callback::Update)) {
     lua_pushinteger(vm, std::min<uint32_t>(elapsed, 100));
     lua_pushinteger(vm, pressed);
     lua_pushinteger(vm, input.held);
-    if (!call(3)) return false;
+    if (appInfo.sdkVersion >= 2) lua_pushinteger(vm, released);
+    if (!call(appInfo.sdkVersion >= 2 ? 4 : 3)) return false;
   }
   return draw(false);
 }

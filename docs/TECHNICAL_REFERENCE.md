@@ -44,15 +44,19 @@ Background playback runs in supported menus. Starting a game pauses the track wh
 
 Captures are buffered in RAM at a target of 10 samples per second and saved as versioned `.ppl` files in `/logs`. The latest completed capture is available in memory if the card write fails. Type `log` over UART at 115200 baud for CSV. Current, battery power, and USB charging status export as `NA`. [Record and review a capture](../README-USER.md#record-a-diagnostic-log)
 
+## Launcher status and controller notifications
+
+The launcher groups radio glyphs, the battery, and its compact percentage into one status row above the clock. The display driver caches the menu pixels behind the sliding connectivity banner so the write-only panel can restore them when the banner leaves. Bluetooth events carry a copy of the controller name. Wi-Fi station events track hotspot joins and departures, and the transfer app reports shutdown. Small queues pass notices to the launcher without drawing from a radio callback. Long text scrolls within the fixed 160 × 24 pixel banner during its 2.6-second hold. Active games and running SDK apps suppress the banner. [Display code](../Display.cpp) · [Controller help](../README-USER.md#pair-a-bluetooth-controller)
+
 ## Wi-Fi transfer and firmware updates
 
-Transfer mode consumes a one-time boot request and starts a password-protected access point at `http://192.168.4.1/`. The reference build uses the Arduino-ESP32 **3.3.2** SoftAP and its DHCP service. The normal launcher, Bluetooth, audio, and ROM scanning are bypassed during this session. The HTTP server handles one transfer at a time. SD uploads fill a 4 KiB buffer, yield to FreeRTOS between writes, and publish the destination only after syncing and closing the temporary file. The temporary file is cleared after a handled failure or when the next transfer session starts. Local controls and the idle timer wait until the active upload or OTA request ends before restarting. [Reference board options](../BUILDING.md#build-and-upload)
+Transfer mode consumes a one-time boot request and starts a password-protected access point at `http://192.168.4.1/`. The reference build uses the Arduino-ESP32 **3.3.2** SoftAP and its DHCP service. The hotspot starts before the launcher initializes audio and indexes ROMs. Bluetooth binds the preferences store and defers radio startup on this boot. The Bluetooth menu can still schedule startup for the next normal boot. The HTTP server processes one upload at a time and updates a progress snapshot that the Transfer app can display. SD uploads use a 4 KiB buffer and yield between writes. After syncing and closing the temporary file, the server hands publication to the launcher loop so final-path changes are serialized with local file operations. The card stays mounted while the hotspot is running. The temporary file is cleared after a handled failure or at the next transfer session. Restart and stop actions wait for the upload to finish. [Reference board options](../BUILDING.md#build-and-upload)
 
 The 16 MB reference partition table has OTA data at `0xe000` and two 3 MiB app slots at `0x10000` and `0x310000`. The app-only image leaves the layout in place. USB installation supplies the bootloader, partition table, initial OTA data, and app. [Pinned 3.3.2 partition table](https://raw.githubusercontent.com/espressif/arduino-esp32/3.3.2/tools/partitions/app3M_fat9M_16MB.csv) · [USB packaging and recovery](../BUILDING.md#package-firmware-for-usb-and-wi-fi)
 
-Browser and microSD updates share the installer. Browser **Install firmware** streams the app to the inactive slot. **Save to microSD** writes a file to `/updates/` for later selection under **Settings → About → Update Software**, which scans that folder and the card root. Before writing, the installer checks the image prefix for ESP32-S3 metadata and Pocket Play's embedded wiring identifier. ESP-IDF validates the completed image and Pocket Play checks its length before selecting the new boot slot.
+Browser and microSD updates share the installer. The installer reads a 448-byte image prefix for the confirmation screen. The first segment carries the original wiring signature followed by a versioned Pocket Play build descriptor. Legacy images with the correct wiring signature remain compatible. Browser **Install firmware** waits up to 30 seconds for a local Yes/No confirmation before writing to flash. microSD installation rechecks the file size and previewed prefix and reserves the inactive slot against concurrent browser installs. During a browser installation, the launcher polls the flash progress and suspends normal input and application updates. **Save to microSD** writes a file to `/updates/` for later selection under **Settings → About → Update Software**, which scans that folder and the card root. Before writing, the installer checks the image prefix for ESP32-S3 metadata and Pocket Play's embedded wiring identifier. ESP-IDF validates the completed image and Pocket Play checks its length before selecting the new boot slot.
 
-The console shows a centered installation screen. Its percentage follows successful flash writes, with 100% reserved for a validated image selected for boot. The browser displays a separate upload bar. Wi-Fi installation waits for **Restart console**. microSD installation restarts automatically. On builds with rollback enabled, startup checks configuration, display, and PSRAM before accepting a pending OTA boot. Recover over USB if the console cannot boot. [Wi-Fi instructions](../README-USER.md#update-firmware-over-wi-fi) · [microSD instructions](../README-USER.md#update-firmware-from-microsd)
+The console shows a centered installation screen. Its percentage follows successful flash writes, with 100% reserved for a validated image selected for boot. The browser displays a separate upload bar. Wi-Fi installation waits for **Restart console** in the browser or **A** on the console. microSD installation restarts automatically. On builds with rollback enabled, startup checks configuration, display, and PSRAM before accepting a pending OTA boot. The success notice is associated with the installed image’s ELF digest and slot and stays pending until the user presses **A** on **OK**. Recover over USB if the console cannot boot. [Wi-Fi instructions](../README-USER.md#update-firmware-over-wi-fi) · [microSD instructions](../README-USER.md#update-firmware-from-microsd)
 
 ## Applications
 
@@ -60,7 +64,7 @@ The console shows a centered installation screen. Its percentage follows success
 
 ## GBA settings and trade-offs
 
-Open **Settings → Emulation → Game Boy Advance** and try **Native** and **Auto** first. The ESP32-S3 port runs the ARM/Thumb interpreter and uses internal RAM for hot buffers when possible. The display task runs on the other core and can skip a presentation when busy. Larger ROMs page from microSD into a PSRAM cache.
+Use **Native** and **Auto** as the first settings to try. The ESP32-S3 port runs the ARM/Thumb interpreter and uses internal RAM for hot buffers when possible. The display task runs on the other core and can skip a presentation when busy. Larger ROMs page from microSD into a PSRAM cache.
 
 | Setting | Options |
 | --- | --- |
@@ -71,19 +75,6 @@ Open **Settings → Emulation → Game Boy Advance** and try **Native** and **Au
 | Game Sound | Off on a fresh install. Turning it off bypasses GBA mixer work. Volume adjusts PCM level. |
 
 At 40 MHz, the native frame takes about 15.36 ms to transfer and the full frame takes 30.72 ms, before overhead.
-
-## Genesis performance settings
-
-Open **Settings → Emulation → Sega Genesis** from Home or from the in-game pause menu. Settings are saved automatically and take effect when a game starts or resumes. An enabled game profile can override display size.
-
-| Setting | Options |
-| --- | --- |
-| **Display Size** | **Native** centers the original image and is the default for Genesis. **Fit** keeps the aspect ratio. **Full** fills the panel. |
-| **Frameskip** | **Auto** can skip one render when the core is behind or the display is busy. **None** renders every emulated frame. **Light** renders every second frame and **High** renders every fourth. The emulated CPUs and audio chips still advance. |
-
-Start with **Native** and **Auto**. Try **Light** if the game itself is running slowly. Genesis uses Arduino SPI in v1.0.2 after a reset was reported with DMA enabled. The firmware ignores the old Genesis DMA preference. The GBA Transfer option is still available under **Game Boy Advance**.
-
-Genesis exchanges two PSRAM framebuffers between the emulator and display task, avoiding a full-frame copy. Use Serial Monitor at **115200 baud** to compare **emulated FPS** with the roughly 60 Hz NTSC or 50 Hz PAL target, and **display FPS** to see how often a picture reaches the panel. Performance varies by game.
 
 ## Measured GBA performance
 

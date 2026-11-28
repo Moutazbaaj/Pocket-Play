@@ -2,19 +2,17 @@
 
 [Project overview](README.md) · [Player guide](README-USER.md) · [Hardware and wiring](docs/HARDWARE.md)
 
+## Browser USB installer
+
+The USB Installer site and downloadable offline HTML support first installation on a blank reference board and recovery. In desktop Chrome or Edge, select a Pocket Play `.ino.bin`, connect through USB-to-UART, and explicitly confirm installation after the board checks pass. The tool supplies the reference bootloader, partition table, and OTA boot data. [Run or build the installer](tools/browser-installer/README.md)
+
 ## Build and upload
 
-Clone the repository into an Arduino sketch folder named `PocketPlay`. If you downloaded `PocketPlay-source.zip` from a release, extract the included `PocketPlay` folder. For a GitHub-generated source ZIP, rename the extracted folder to `PocketPlay`.
-
-```sh
-git clone https://github.com/Moutazbaaj/Pocket-Play.git PocketPlay
-```
-
-1. Open `PocketPlay.ino` in Arduino IDE. Keep the sketch, its other source files, and the `src/` directory together.
+1. Clone or extract the repository into a folder named `PocketPlay` and open `PocketPlay.ino` in Arduino IDE. Keep the sketch, its other source files, and the `src/` directory together.
 2. In **Boards Manager**, select **esp32 by Espressif Systems**, choose **3.3.2** in the version list, and install it. This is the reference build and Wi-Fi Transfer version on macOS and Windows. The board package version is independent of the Arduino IDE version. If the package is missing, add Espressif’s stable package index under **Additional Boards Manager URLs** in Preferences. [Installation guide](https://docs.espressif.com/projects/arduino-esp32/en/latest/installing.html) · [Arduino-ESP32 3.3.2 release](https://github.com/espressif/arduino-esp32/releases/tag/3.3.2)
 3. Select the board options below. Connect Pocket Play through the **USB-to-UART** port and select that serial port.
 4. Click **Verify**, then **Upload**. Close any other serial monitor if the port is busy. If the board fails to enter download mode automatically, hold **BOOT**, tap **RESET/EN**, then release **BOOT** and retry the upload. [Espressif upload troubleshooting](https://docs.espressif.com/projects/arduino-esp32/en/latest/troubleshooting.html)
-5. Open Serial Monitor at **115200 baud**. The startup log reports the detected flash and PSRAM. The target module should report **16 MiB flash** and **8 MiB PSRAM**. On the handheld, open **Settings → About → About Pocket Play → Build version** to confirm the installed firmware and Arduino-ESP32 versions.
+5. Open Serial Monitor at **115200 baud**. The startup log reports the detected flash and PSRAM. The target module should report **16 MiB flash** and **8 MiB PSRAM**.
 
 | Arduino IDE option | Value for the N16R8 build |
 | --- | --- |
@@ -64,14 +62,15 @@ esptool --chip esp32s3 --port YOUR_SERIAL_PORT --baud 115200 write-flash \
   0xe000 boot_app0.bin 0x10000 PocketPlay.ino.bin
 ```
 
-Release the app image and USB package as clearly labeled downloads. The app may be renamed to include a version or Git revision if it still ends in `.ino.bin`. Include SHA-256 checksums, the exact source revision and build settings, corresponding source, and license notices. [Third-party notices](THIRD_PARTY_NOTICES.md)
+Use the app image for either OTA method. v1.1.0 shows the image details before asking for approval and the installed version after a successful reboot. Release the app image and USB package as clearly labeled downloads. The app may be renamed to include a version or Git revision if it still ends in `.ino.bin`. Include SHA-256 checksums, the exact source revision and build settings, corresponding source, and license notices. [Third-party notices](THIRD_PARTY_NOTICES.md)
 
 ### Troubleshoot Wi-Fi and firmware updates
 
 | What you see | What to check |
 | --- | --- |
-| The hotspot is missing, the client has no IPv4 address, or the page fails to load | Confirm Pocket Play is on the **Wi-Fi Transfer** screen, join the shown network, and use the exact HTTP address. If this started after compiling or flashing from another computer, confirm **esp32 by Espressif Systems 3.3.2** and the full reference board settings there, then rebuild and upload over USB. |
+| The hotspot is missing, the client has no IPv4 address, or the page fails to load | Open **Transfer** on Home and confirm Wi-Fi is on. Join the shown network and use the exact HTTP address. If this started after compiling or flashing from another computer, confirm **esp32 by Espressif Systems 3.3.2** and the full reference board settings there, then rebuild and upload over USB. |
 | The page says the console needs a USB firmware update, or **Update Software** is missing | Install a current build over USB with the reference 16 MB dual-slot partition scheme. An OTA firmware update leaves that partition table in place. |
 | The updater reports an invalid image, different wiring, or a size error | Use the matching Pocket Play app file ending in `.ino.bin`, check its release checksum, and confirm it fits the 3 MiB slot. |
+| The browser is waiting for approval | Review the firmware preview on Pocket Play within 30 seconds and choose **Yes**. Save and exit any running game or app and stop recording diagnostics first. |
 | The upload is interrupted | Reconnect and retry. A new transfer session clears any unfinished temporary microSD upload. For repeated resets, capture the `Wi-Fi upload` lines and the next boot’s `Reset reason` at 115200 baud. |
 | Pocket Play cannot boot after installing | Use the [USB install or recovery package](#package-firmware-for-usb-and-wi-fi). |

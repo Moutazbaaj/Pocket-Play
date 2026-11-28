@@ -1,15 +1,9 @@
 # Pocket Play app SDK
 
-SDK **1** lets you write small games and tools that run from microSD. Use any plain-text editor to create a Lua package. You can install and run it on a Pocket Play with SDK 1 without building the firmware.
-
-[Write your first app](#write-your-first-app) · [Examples](#test-applications) · [Install an app](#install-and-launch) · [API reference](#app-lifecycle) · [Troubleshooting](#troubleshoot-an-app)
-
-## Write your first app
-
-Write a Lua source file with the two header lines below and save it with a `.ppapp` extension. A package is one plain-text file of up to **16 KiB**. Its filename is the app ID, using 1–32 lowercase letters, digits, underscores, or hyphens and starting with a letter or digit. The display title accepts up to 32 printable ASCII characters.
+SDK **2** lets you write small games and tools that run from microSD. Write a Lua source file with the two header lines below and save it with a `.ppapp` extension. A package is one plain-text file of up to **32 KiB**. Existing SDK 1 packages are supported with their original API, 16 KiB file limit, and 256-byte save limit. Its filename is the app ID, using 1–32 lowercase letters, digits, underscores, or hyphens and starting with a letter or digit. The display title accepts up to 32 printable ASCII characters.
 
 ```lua
--- PocketPlay SDK 1
+-- PocketPlay SDK 2
 -- Title: Hello Pocket Play
 
 local background = app.rgb(14, 24, 30)
@@ -23,20 +17,18 @@ function draw(full)
 end
 ```
 
-1. Save the example as `hello.ppapp` in UTF-8 without a byte order mark. Keep both header lines at the top.
-2. With a card reader, copy the file to the microSD root or `/app-install/`. On Pocket Play, open **Settings → About → Install Application** and select **Hello Pocket Play**. For the browser workflow, see [Install and launch](#install-and-launch).
-3. Open **Applications** on Home and launch **Hello Pocket Play**. The app should show its greeting. Press **Menu** to exit.
-4. Change the greeting in your editor and reinstall the package. For input, tones, and persistent state, start with [Button Lab](../examples/pocketplay-sdk/button-lab.ppapp).
+Name this file `hello.ppapp`. The two header lines must come first. Use UTF-8 without a byte order mark. Try [Button Lab](../examples/pocketplay-sdk/button-lab.ppapp) for a working example with controls, sound, and a saved count.
 
 ## Test applications
 
+- [Sprite Lab](../examples/pocketplay-sdk/sprite-lab.ppapp) moves an indexed sprite, mirrors it when you release A, and uses the SDK 2 drawing helpers.
 - [RGB Mixer](../test-applications/rgb-mixer.ppapp) previews RGB colors and saves a swatch.
 - [Unit Converter](../test-applications/unit-converter.ppapp) converts temperature, length, and weight.
 - [Block Catch](../test-applications/block-catch.ppapp) is a falling-block game with a saved high score.
 
 ## Install and launch
 
-- On the Wi-Fi Transfer page, choose a package under **Applications**. **Install application** writes it to `/apps/` on microSD. Restart from the browser, then launch it under **Applications** on Home.
+- On the Wi-Fi Transfer page, choose a package under **Applications**. **Install application** writes it to `/apps/` on microSD. After the upload succeeds, press **B** in Transfer and launch it under **Applications** on Home.
 - **Save to microSD** on the Wi-Fi page stores the package in `/app-install/`. You can also copy it to that folder or to the card root with a card reader. From the console, choose **Settings → About → Install Application** and press **A** on the package. The installer copies it to `/apps/` and keeps the original. Restarting is unnecessary after a console install.
 - Press **Menu** to exit a running app. Press **Select** in Applications or Install Application to rescan. The list shows up to 96 packages. To replace a development build, remove its old `.ppapp` from `/apps/` using a card reader, then install the new one under the same ID. The saved record stays with the ID.
 
@@ -45,14 +37,14 @@ end
 | Function | When Pocket Play calls it |
 | --- | --- |
 | `init()` | Optional. Initialize app state and read a saved record. |
-| `update(dt, pressed, held)` | Optional. Runs about every 33 ms when time permits. `dt` is elapsed milliseconds capped at 100. `pressed` includes new button presses since the previous update. `held` contains the current buttons. |
+| `update(dt, pressed, held[, released])` | Optional. Runs about every 33 ms when time permits. `dt` is elapsed milliseconds capped at 100. `pressed` includes new button presses since the previous update. `held` contains the current buttons. SDK 2 passes `released` for buttons observed going from held to up. |
 | `draw(full)` | Required. Called after initialization, after each update, and when the display wakes. Draw the whole view when `full` is true. Redraw only changed areas on other frames. |
 
 The canvas is **320 × 224**. Pocket Play reserves the bottom 16 pixels for its exit hint. Buttons from the handheld, USB HID, and compatible Bluetooth LE controllers share the same masks. Test a new A press with `(pressed & app.A) ~= 0`. The host handles **Menu**.
 
 | API | Behavior |
 | --- | --- |
-| `app.SDK`, `app.WIDTH`, `app.HEIGHT` | SDK version and canvas size. |
+| `app.SDK`, `app.WIDTH`, `app.HEIGHT` | Package SDK version and canvas size. |
 | `app.UP`, `app.DOWN`, `app.LEFT`, `app.RIGHT`, `app.A`, `app.B`, `app.START`, `app.SELECT`, `app.L`, `app.R` | Button masks. |
 | `app.rgb(r, g, b)` | Converts 0–255 components to RGB565. |
 | `app.clear(color)` | Fills the app canvas. |
@@ -61,18 +53,26 @@ The canvas is **320 × 224**. Pocket Play reserves the bottom 16 pixels for its 
 | `app.sprite(x, y, w, h, pixels)` | Draws a sprite up to 32 × 32 inside the canvas. Supply one little-endian RGB565 value per pixel in a Lua string. |
 | `app.tone(hz, ms)` | Queues a tone from 80–4000 Hz for 10–250 ms. Returns whether it was queued. Uses **Settings → Sound → Game Sound** and the system volume. Background music yields while an app is open. |
 | `app.load()` | Returns the app's single saved record as a string, or `nil`. Read it at startup. |
-| `app.save(data)` | Saves up to 256 bytes to `/app-data/<id>.sav` and returns success. Save after an event. Calls are limited to one save attempt per second and one storage operation per callback. |
+| `app.save(data)` | Saves up to 1024 bytes with SDK 2, or 256 bytes with SDK 1, to `/app-data/<id>.sav` and returns success. Save after an event. Calls are limited to one save attempt per second and one storage operation per callback. |
+
+### SDK 2 API
+
+| API | Behavior |
+| --- | --- |
+| `app.rect(x, y, w, h, color)` | Draws a one-pixel outline clipped to the canvas. |
+| `app.line(x1, y1, x2, y2, color)` | Draws a one-pixel line between two points inside the canvas. |
+| `app.textWidth(text[, scale])` | Returns the pixel width for the built-in fixed-width font. |
+| `app.ticks()` | Returns elapsed milliseconds since the app started as a nonnegative 31-bit integer. |
+| `app.blit(x, y, w, h, pixels, palette[, transparent, flipX, flipY])` | Draws an indexed sprite up to 64 × 64, clipped at canvas edges. `pixels` is one byte per pixel and `palette` contains 1–256 little-endian RGB565 entries. Index 0 refers to the first palette entry. Pass an optional transparent index or `nil`, then optional booleans for mirroring. |
+
+For example, the first two bytes below select white and the last two select transparent black. The palette is packed as binary bytes using Lua escapes.
+
+```lua
+local palette = "\0\0\255\255"
+app.blit(10, 20, 2, 2, "\1\1\0\0", palette, 0)
+```
 
 Apps use Lua 5.4 syntax, `math`, and the base functions `assert`, `error`, `ipairs`, `next`, `pairs`, `select`, `tonumber`, `tostring`, and `type`. The runtime loads one source app into a Lua heap limited to 96 KiB of PSRAM. Apps use the APIs above for hardware and storage access. Each callback has an execution and drawing budget. An app that fails returns you to Applications. Use Serial Monitor at 115200 baud for the error message.
-
-## Troubleshoot an app
-
-| What you see | What to check |
-| --- | --- |
-| The package is missing from Install Application | Confirm the lowercase filename and `.ppapp` extension, both SDK header lines, and the 16 KiB limit. With the file in the card root or `/app-install/`, press **Select** to rescan. |
-| The installer keeps the existing app | Remove the installed file from `/apps/` and install the new one. Keep the same filename to use the existing save in `/app-data/`. |
-| The app exits on launch | Open Serial Monitor at **115200 baud** and try launching again. Check the reported Lua error, including whether the package defines `draw(full)`. |
-| A large redraw exceeds the drawing budget | Use a full redraw for `draw(true)`. On other calls, repaint only the regions that changed. |
 
 ## Native C++ contributions
 

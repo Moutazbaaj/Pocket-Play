@@ -1,0 +1,93 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline' data:; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'">
+<meta name="description" content="Install Pocket Play from a local firmware file on a blank or existing ESP32-S3 reference board.">
+<title>Pocket Play USB Installer</title>
+<style>
+  :root { color-scheme: dark; --paper: #141c1e; --panel: #1b2629; --border: #394a4e; --mint: #9be6ba;
+    --ink: #f1f7f3; --dim: #bccdc6; font: 16px/1.55 system-ui, sans-serif; }
+  * { box-sizing: border-box; }
+  body { margin: 0; color: var(--ink); background: var(--paper); }
+  main { max-width: 720px; padding: clamp(24px, 6vw, 64px) 22px; margin: auto; }
+  h1 { font-size: clamp(2rem, 5vw, 3.5rem); letter-spacing: -.05em; line-height: 1.05; margin: 0 0 12px; }
+  p { margin: 0 0 14px; }
+  .build { color: var(--mint); font-family: ui-monospace, monospace; margin-bottom: 28px; overflow-wrap: anywhere; }
+  .panel { border: 1px solid var(--border); border-radius: 14px; padding: 24px; background: var(--panel); }
+  ol { padding-left: 22px; margin: 0 0 20px; }
+  li + li { margin-top: 6px; }
+  label { display: flex; align-items: start; gap: 8px; margin: 16px 0; }
+  input { accent-color: var(--mint); margin: .42em 0 0; }
+  .actions { display: flex; gap: 10px; flex-wrap: wrap; }
+  button { font: inherit; font-weight: 650; border: 1px solid var(--border); color: var(--ink);
+    background: transparent; cursor: pointer; padding: 9px 16px; border-radius: 8px; }
+  #install { background: var(--mint); color: #14251f; border-color: var(--mint); }
+  button:disabled { opacity: .45; cursor: default; }
+  :focus-visible { outline: 2px solid var(--mint); outline-offset: 3px; }
+  #status { color: var(--dim); margin: 16px 0 0; min-height: 1.6em; }
+  progress { width: 100%; accent-color: var(--mint); margin-top: 12px; }
+  details { margin-top: 18px; color: var(--dim); }
+  summary { cursor: pointer; }
+  pre { max-height: 240px; overflow: auto; white-space: pre-wrap; font-size: .8rem; }
+  code { overflow-wrap: anywhere; }
+  a { color: var(--mint); }
+  .downloads { display: flex; flex-wrap: wrap; gap: 16px; margin-bottom: 24px; }
+  .file { margin-bottom: 16px; }
+  .file label { margin: 0 0 8px; font-weight: 650; }
+  input[type="file"] { font: inherit; max-width: 100%; }
+  input[type="file"]::file-selector-button { font: inherit; border: 1px solid var(--border); color: var(--ink);
+    background: var(--paper); padding: 6px 10px; border-radius: 6px; margin-right: 10px; cursor: pointer; }
+  #file-details { color: var(--dim); overflow-wrap: anywhere; margin-top: 8px; }
+</style>
+</head>
+<body>
+<main>
+  <h1>Pocket Play USB Installer</h1>
+  <p class="build">ESP32-S3-WROOM-1-N16R8 · 16 MiB flash · 8 MiB PSRAM</p>
+  <p>Install Pocket Play on a blank board or recover an existing console. The installer supplies the bootloader and partition files. You choose the firmware to install.</p>
+  @@DOWNLOADS@@
+  <section class="panel" aria-label="USB installation">
+    <ol>
+      <li>Choose the Pocket Play firmware file ending in <code>.ino.bin</code>.</li>
+      <li>Connect through <strong>USB-to-UART</strong> and close any serial monitor.</li>
+      <li>Select <strong>Connect board</strong>, choose the serial port, then select <strong>Install firmware</strong> after the checks pass.</li>
+    </ol>
+    <div class="file">
+      <label for="firmware">Pocket Play firmware</label>
+      <input id="firmware" type="file" accept=".bin,application/octet-stream" disabled>
+      <p id="file-details" role="status">Choose a firmware file to start.</p>
+    </div>
+    <label><input id="reference" type="checkbox"> <span>My board is marked <strong>ESP32-S3-WROOM-1-N16R8</strong> and uses the Pocket Play reference wiring.</span></label>
+    <div class="actions">
+      <button id="connect" disabled>Connect board</button>
+      <button id="install" disabled>Install firmware</button>
+      <button id="disconnect" disabled>Disconnect</button>
+    </div>
+    <p id="status" role="status">Checking browser support…</p>
+    <progress id="progress" value="0" aria-label="Firmware installation progress" hidden></progress>
+    <details><summary>Serial log</summary><pre id="log"></pre></details>
+  </section>
+  <details>
+    <summary>Connection help</summary>
+    <p>Use desktop Chrome or Edge. Close Arduino Serial Monitor or any other app using the same port. If the board does not respond, hold <strong>BOOT</strong>, tap <strong>RESET/EN</strong>, release <strong>BOOT</strong>, and retry.</p>
+    <p>If your browser blocks serial access from a local file, serve the folder with <code>python3 -m http.server 8000 --bind 127.0.0.1</code> and open the same file through <code>http://localhost:8000/</code>.</p>
+  </details>
+  <details>
+    <summary>Installer licenses</summary>
+    <pre>@@NOTICES@@</pre>
+  </details>
+  <details>
+    <summary>First install, recovery, and updates</summary>
+    <p>The installer writes the bootloader, partition table, OTA boot data, and the selected firmware. It leaves full-chip erase off. For routine updates on a running Pocket Play with compatible OTA slots, use Wi-Fi or microSD.</p>
+    <p>Keep the board connected while the write is in progress. When verification finishes, the installer restarts the board into Pocket Play.</p>
+  </details>
+  <noscript>This installer requires JavaScript and a browser with Web Serial.</noscript>
+</main>
+<script>@@MD5@@</script>
+<script type="module">
+@@INSTALLER@@
+</script>
+</body>
+</html>
