@@ -1,0 +1,189 @@
+-- PocketPlay SDK 2
+-- Title: Orbital Courier
+
+local title, accent = "ORBITAL COURIER", app.rgb(143, 226, 255)
+local briefing = "Fly through the cyan delivery gates."
+local controls = "D-pad steer   A hold boost"
+local extra = "Green fuel   Gold shield   Red debris"
+local missions = {
+  {name="INNER RING", gates=4, spacing=230, speed=67, fuel=25, debris=1},
+  {name="DUST VEIL", gates=5, spacing=215, speed=76, fuel=22, debris=2},
+  {name="BLUE RELAY", gates=6, spacing=208, speed=80, fuel=20, debris=3},
+  {name="ECLIPSE RUN", gates=7, spacing=196, speed=86, fuel=19, debris=4},
+  {name="LAST ORBIT", gates=8, spacing=186, speed=92, fuel=17, debris=5},
+}
+local bg = app.rgb(13, 20, 32)
+local ink = app.rgb(229, 240, 249)
+local dim = app.rgb(153, 175, 190)
+local danger = app.rgb(244, 105, 102)
+local chapter, unlocked, phase, dirty, pending = 1, 1, "brief", true, false
+local beginMission, playFrame, drawMission
+local result
+
+local function caption(x, y, value, color, background, size)
+  app.text(x, y, value, color or ink, background or bg, size or 1)
+end
+
+local function centered(y, value, color, size)
+  caption((320 - app.textWidth(value, size or 1)) // 2, y, value, color, 0, size)
+end
+
+local function finish(won, message)
+  phase, result, dirty = won and "win" or "loss", message, true
+  if won and chapter == unlocked and unlocked < #missions then
+    unlocked = unlocked + 1
+    if not app.save(tostring(unlocked)) then pending = app.ticks() + 1100 end
+  end
+  app.tone(won and 1250 or 186, 190)
+end
+
+function init()
+  unlocked = math.max(1, math.min(#missions, math.floor(tonumber(app.load()) or 1)))
+  chapter = unlocked
+end
+
+function update(dt, pressed, held)
+  if phase == "play" then
+    if pressed & app.START ~= 0 then phase, dirty = "brief", true
+    else playFrame(dt, pressed, held) end
+  elseif phase == "brief" then
+    if pressed & app.LEFT ~= 0 and chapter > 1 then chapter, dirty = chapter - 1, true end
+    if pressed & app.RIGHT ~= 0 and chapter < unlocked then chapter, dirty = chapter + 1, true end
+    if pressed & app.A ~= 0 then
+      beginMission(missions[chapter])
+      phase, dirty = "play", true
+    end
+  elseif pressed & app.B ~= 0 then
+    phase, dirty = "brief", true
+  elseif pressed & app.A ~= 0 then
+    if phase == "win" then
+      chapter, phase, dirty = math.min(#missions, chapter + 1), "brief", true
+    else
+      beginMission(missions[chapter])
+      phase, dirty = "play", true
+    end
+  end
+  -- A slow card or a second close completion can defer the save.
+  if pending and app.ticks() >= pending then
+    if app.save(tostring(unlocked)) then pending = false
+    else pending = app.ticks() + 1100 end
+  end
+end
+
+function draw(full)
+  if not full and not dirty then return end
+  dirty = false
+  if phase == "play" then
+    drawMission(full)
+    return
+  end
+  app.clear(0)
+  app.fill(12, 16, 296, 3, accent)
+  centered(29, title, accent)
+  centered(66, "MISSION " .. chapter .. " / " .. #missions, dim)
+  centered(86, missions[chapter].name, ink)
+  if phase == "brief" then
+    centered(121, briefing, ink)
+    centered(143, controls, dim)
+    centered(167, extra, dim)
+    centered(198, "Left/Right choose   A start", accent)
+  else
+    centered(128, phase == "win" and "MISSION COMPLETE" or "MISSION FAILED", phase == "win" and accent or danger)
+    centered(159, result, ink)
+    centered(198, phase == "win" and "A continue   B missions" or "A retry   B missions", accent)
+  end
+end
+
+local field = app.rgb(9,14,30)
+local frame = app.rgb(40,64,87)
+local green, gold = app.rgb(110,219,133), app.rgb(252,201,88)
+local stars = {{26,64},{49,100},{76,47},{171,37},{251,48},{294,74},{282,144},{48,169},{226,98}}
+local cargo, objects, cursor, progress, shipX, shipY, fuel, shields, collected, clock, alert
+local function object(depth, x, y, kind)
+  objects[#objects + 1] = {depth, x, y, kind}
+end
+
+beginMission = function(m)
+  cargo, objects, cursor, progress = m, {}, 1, 0
+  shipX, shipY, fuel, shields, collected, clock, alert = 0, 0, m.fuel, 3, 0, 0, "ALIGN WITH THE GATE"
+  for i = 1, m.gates do
+    local at = m.spacing * i
+    local x, y = ((i * 5 + chapter) % 3 - 1) * 0.68, ((i + chapter) % 3 - 1) * 0.58
+    object(at - 132, 0, 0, i % 3 == 0 and "shield" or "fuel")
+    for k = 1, m.debris do
+      local lane = ((i + k * 2) % 3 - 1) * 0.72
+      local tier = ((i + k) % 3 - 1) * 0.68
+      object(at - 116 + k * 14, lane, tier, "debris")
+    end
+    object(at, x, y, "gate")
+  end
+end
+
+playFrame = function(dt, pressed, held)
+  local boost = held & app.A ~= 0
+  local dx = (held & app.RIGHT ~= 0 and 1 or 0) - (held & app.LEFT ~= 0 and 1 or 0)
+  local dy = (held & app.DOWN ~= 0 and 1 or 0) - (held & app.UP ~= 0 and 1 or 0)
+  shipX = math.max(-1, math.min(1, shipX + dx * dt * 0.0022))
+  shipY = math.max(-1, math.min(1, shipY + dy * dt * 0.0022))
+  progress = progress + dt * cargo.speed * (boost and 1.55 or 1) / 1000
+  fuel = fuel - dt * (boost and 2.9 or 1.34) / 1000
+  while objects[cursor] and objects[cursor][1] <= progress do
+    local o = objects[cursor]
+    local near = math.abs(shipX - o[2]) < 0.34 and math.abs(shipY - o[3]) < 0.34
+    if o[4] == "gate" then
+      if not near then finish(false, "Delivery gate missed.") return end
+      collected, alert = collected + 1, "CARGO DELIVERED"
+      app.tone(990, 100)
+      if collected == cargo.gates then finish(true, "All stations supplied.") return end
+    elseif near and o[4] == "debris" then
+      shields, alert = shields - 1, "DEBRIS STRIKE"
+      app.tone(225, 90)
+    elseif near and o[4] == "fuel" then
+      fuel, alert = math.min(cargo.fuel, fuel + 13), "FUEL POD RECOVERED"
+      app.tone(680, 80)
+    elseif near then
+      shields, alert = math.min(3, shields + 1), "SHIELD POD RECOVERED"
+      app.tone(750, 80)
+    end
+    cursor = cursor + 1
+  end
+  if shields <= 0 then finish(false, "Shield integrity exhausted.")
+  elseif fuel <= 0 then finish(false, "Fuel depleted.")
+  else
+    clock = clock + dt
+    if clock >= 60 then dirty, clock = true, 0 end
+  end
+end
+
+local function drawObject(o)
+  local distance = o[1] - progress
+  local scale = 82 / (82 + distance)
+  local size = math.max(2, math.floor((o[4] == "gate" and 31 or 13) * scale))
+  local cx = math.floor(160 + o[2] * 119 * scale)
+  local cy = math.floor(101 + o[3] * 63 * scale)
+  local color = o[4] == "fuel" and green or (o[4] == "shield" and gold or danger)
+  if o[4] == "gate" then
+    app.rect(cx - size, cy - size, size * 2, size * 2, accent)
+    app.fill(cx - 2, cy - size, 4, 4, accent)
+  else
+    app.fill(cx - size, cy - size, size * 2, size * 2, color)
+  end
+end
+
+drawMission = function()
+  app.fill(0,0,320,187,field)
+  for _, star in ipairs(stars) do app.fill(star[1],star[2],2,2,frame) end
+  app.fill(0,101,320,1,frame)
+  local far = cursor
+  while far < #objects and objects[far + 1][1] - progress < 390 do far = far + 1 end
+  for i = far, cursor, -1 do
+    if objects[i][1] - progress < 390 then drawObject(objects[i]) end
+  end
+  local x, y = math.floor(160 + shipX * 119), math.floor(101 + shipY * 63)
+  app.rect(x - 7,y - 7,15,15,ink)
+  app.fill(x - 2,y - 2,4,4,ink)
+  app.fill(0,187,320,37,bg)
+  caption(8,192,"GATES " .. collected .. "/" .. cargo.gates .. "  FUEL " .. math.ceil(fuel) .. "  SHIELD " .. shields)
+  caption(8,208,alert,accent)
+  caption(210,208,"Start menu",dim)
+end

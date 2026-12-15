@@ -49,6 +49,8 @@ If a transfer is interrupted, check the browser result and retry the file. If th
 
 ## Install and launch applications
 
+To install the SDK collection in one step, copy its `.ppapp` files into `/apps/`. Open **Applications** and press **Select** if the list needs a refresh. [Collection download](https://github.com/Moutazbaaj/Pocket-Play/releases/download/v1.1.0/PocketPlay-v1.1.0-SDK-Collection.zip) · [Games, apps, and controls](examples/pocketplay-sdk/collection/README.md)
+
 1. Get a Pocket Play package ending in `.ppapp`. You can try [Button Lab](examples/pocketplay-sdk/button-lab.ppapp).
 2. In the Wi-Fi page's **Applications** section, select the package and click **Install application** to install it on microSD. Press **B** in Transfer to return to Home. You can also choose **Save to microSD** to install it later.
 3. If you saved it for later or copied it to `/app-install/` or the card root, open **Settings → About → Install Application**, highlight the package, and press **A**.

@@ -1,5 +1,8 @@
 #include "AppRuntime.h"
 #include "AppPackage.h"
+#include "AppRadio.h"
+#include "BluetoothControls.h"
+#include "WifiTransfer.h"
 #include "src/lua/lua.hpp"
 
 #include <Arduino.h>
@@ -259,6 +262,62 @@ int load(lua_State *lua) {
   return 1;
 }
 
+int netOpen(lua_State *lua) {
+  const char *requested = luaL_checkstring(lua, 1);
+  auto mode = AppRadio::Mode::Closed;
+  if (!strcmp(requested, "wifi") && WifiTransfer::active()) mode = AppRadio::Mode::Wifi;
+  if (!strcmp(requested, "ble") && BluetoothControls::appLinkReady()) mode = AppRadio::Mode::Ble;
+  if (mode == AppRadio::Mode::Closed) {
+    lua_pushnil(lua);
+    return 1;
+  }
+  char code[AppRadio::codeLength + 1];
+  snprintf(code, sizeof(code), "%06lu", static_cast<unsigned long>(AppRadio::open(mode)));
+  lua_pushstring(lua, code);
+  return 1;
+}
+
+int netClose(lua_State *) {
+  AppRadio::close();
+  return 0;
+}
+
+int netStatus(lua_State *lua) {
+  const auto state = AppRadio::status();
+  const bool wifi = WifiTransfer::active();
+  const bool ble = BluetoothControls::appLinkReady();
+  const bool wifiLink = wifi && state.mode == AppRadio::Mode::Wifi;
+  const bool bleLink = ble && state.mode == AppRadio::Mode::Ble;
+  lua_pushstring(lua, wifiLink ? "wifi" : bleLink ? "ble" : "closed");
+  lua_pushboolean(lua, wifiLink ? WifiTransfer::clientConnected() && state.peer : bleLink && state.peer);
+  lua_pushboolean(lua, wifi);
+  lua_pushboolean(lua, ble);
+  return 4;
+}
+
+int netController(lua_State *lua) {
+  const auto controller = BluetoothControls::status();
+  if (controller.state == BluetoothControls::State::Connected) lua_pushstring(lua, controller.connected);
+  else lua_pushnil(lua);
+  return 1;
+}
+
+int netSend(lua_State *lua) {
+  size_t length = 0;
+  const char *message = luaL_checklstring(lua, 1, &length);
+  luaL_argcheck(lua, length > 0 && length <= AppRadio::maxMessage, 1, "expected 1 to 20 bytes");
+  lua_pushboolean(lua, AppRadio::publish(message, length));
+  return 1;
+}
+
+int netReceive(lua_State *lua) {
+  char message[AppRadio::maxMessage];
+  const size_t length = AppRadio::take(message);
+  if (length) lua_pushlstring(lua, message, length);
+  else lua_pushnil(lua);
+  return 1;
+}
+
 int openApi(lua_State *lua) {
   luaL_requiref(lua, "_G", luaopen_base, 0);
   lua_newtable(lua);
@@ -282,6 +341,16 @@ int openApi(lua_State *lua) {
       {nullptr, nullptr},
     };
     luaL_setfuncs(lua, drawing, 0);
+    constexpr luaL_Reg net[] = {
+      {"open", netOpen}, {"close", netClose}, {"status", netStatus},
+      {"send", netSend}, {"receive", netReceive}, {"controller", netController}, {nullptr, nullptr},
+    };
+    luaL_newlib(lua, net);
+    lua_pushinteger(lua, 1);
+    lua_setfield(lua, -2, "version");
+    lua_pushinteger(lua, AppRadio::maxMessage);
+    lua_setfield(lua, -2, "maxMessage");
+    lua_setfield(lua, -2, "net");
   }
   lua_pushinteger(lua, appInfo.sdkVersion);
   lua_setfield(lua, -2, "SDK");
@@ -439,7 +508,10 @@ bool AppRuntime::redraw() {
 }
 
 void AppRuntime::stop() {
-  if (vm) lua_close(vm);
+  if (vm) {
+    AppRadio::close();
+    lua_close(vm);
+  }
   vm = nullptr;
   playTone = nullptr;
 }

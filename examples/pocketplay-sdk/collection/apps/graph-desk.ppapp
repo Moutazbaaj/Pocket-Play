@@ -1,0 +1,90 @@
+-- PocketPlay SDK 2
+-- Title: Graph Desk
+
+local bg, graph = app.rgb(21,24,35), app.rgb(27,34,48)
+local ink, blue, dim = app.rgb(234,239,248), app.rgb(128,195,254), app.rgb(130,150,166)
+local modes = {"A*X+B","A*X^2+B*X+C","A*SIN(B*X)+C","A*ABS(X-B)+C"}
+local ranges = {2,5,10,20}
+local values = {10,10,0}
+local mode, selected, zoom, probe, dirty, note = 1, 1, 2, 34, true, ""
+local function value(x)
+  local a,b,c = values[1]/10,values[2]/10,values[3]/10
+  if mode == 1 then return a*x+b end
+  if mode == 2 then return a*x*x+b*x+c end
+  if mode == 3 then return a*math.sin(b*x)+c end
+  return a*math.abs(x-b)+c
+end
+
+local function fixed(n)
+  n = math.floor(n * 100 + 0.5)
+  local a = math.abs(n)
+  return (n < 0 and "-" or "") .. a // 100 .. "." .. (a%100 < 10 and "0" or "") .. a%100
+end
+
+function init()
+  local data = math.tointeger(tonumber(app.load()) or 0)
+  if not data or data <= 0 then return end
+  mode, zoom = ((data >> 24) & 3)+1, ((data >> 26) & 3)+1
+  for i = 1,3 do values[i] = math.max(-99, math.min(99, ((data >> ((i-1)*8)) & 255)-99)) end
+end
+
+function update(dt, pressed, held)
+  if pressed == 0 then return end
+  if held & app.B ~= 0 then
+    if pressed & app.UP ~= 0 then zoom = math.min(4,zoom+1) end
+    if pressed & app.DOWN ~= 0 then zoom = math.max(1,zoom-1) end
+  else
+    if pressed & app.UP ~= 0 then selected = (selected+2)%4+1 end
+    if pressed & app.DOWN ~= 0 then selected = selected%4+1 end
+  end
+  if pressed & app.A ~= 0 then mode = mode%4+1 end
+  if pressed & app.R ~= 0 then zoom = math.min(4,zoom+1) end
+  if pressed & app.L ~= 0 then zoom = math.max(1,zoom-1) end
+  local move = (pressed & app.RIGHT ~= 0 and 1 or 0)-(pressed & app.LEFT ~= 0 and 1 or 0)
+  if selected == 4 then probe = math.max(0,math.min(68,probe + move))
+  else
+    local step = held & app.B ~= 0 and 10 or 1
+    values[selected] = math.max(-99,math.min(99,values[selected] + move*step))
+  end
+  if pressed & app.SELECT ~= 0 then
+    local data = ((zoom-1) << 26) | ((mode-1) << 24) | (1 << 28)
+    for i = 1,3 do data = data | ((values[i]+99) << ((i-1)*8)) end
+    note = app.save(tostring(data)) and "SAVED" or "WAIT"
+  end
+  dirty = true
+end
+
+function draw(full)
+  if not full and not dirty then return end
+  dirty = false
+  if full then
+    app.fill(0,0,320,33,bg)
+    app.fill(0,204,320,20,bg)
+    app.text(9,10,"GRAPH DESK",blue,bg,2)
+    app.text(9,205,"A curve  B+Up/Down zoom  Select save",dim,bg)
+  end
+  app.fill(0,33,320,17,bg)
+  app.fill(0,170,320,34,bg)
+  app.fill(0,50,12,120,bg)
+  app.fill(308,50,12,120,bg)
+  app.text(9,35,modes[mode] .. "       RANGE +/-" .. ranges[zoom],ink,bg)
+  app.fill(12,50,296,120,graph)
+  app.fill(12,109,296,1,dim)
+  app.fill(159,50,1,120,dim)
+  local range = ranges[zoom]
+  for sample = 0,68 do
+    local x = (sample-34)*range/34
+    local y = math.floor(109 - value(x)*57/range)
+    if y >= 51 and y <= 166 then
+      local sx = 23+sample*4
+      app.fill(sx,y,3,3,sample == probe and ink or blue)
+    end
+  end
+  if selected == 4 then app.fill(24+probe*4,50,1,120,blue) end
+  local x = (probe-34)*range/34
+  for i, name in ipairs({"A","B","C","X"}) do
+    local label = name .. ":" .. fixed(i == 4 and x or values[i]/10)
+    app.text(8+(i-1)*78,177,label,i==selected and blue or dim,bg)
+  end
+  app.text(9,192,"Y(" .. fixed(x) .. ") = " .. fixed(value(x)) .. "  " .. note,ink,bg)
+end

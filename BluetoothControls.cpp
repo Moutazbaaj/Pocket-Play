@@ -1,4 +1,5 @@
 #include "BluetoothControls.h"
+#include "AppBleLink.h"
 #include "NotificationQueue.h"
 
 #include <Arduino.h>
@@ -68,6 +69,7 @@ struct Request {
 
 Preferences *settings = nullptr;
 bool radioRunning = false;
+bool appLinkRegistered = false;
 std::atomic<bool> radioWanted{false};
 std::atomic<bool> saveController{false};
 enum class HostSync { Pending, Ready, NoAddress };
@@ -570,6 +572,7 @@ void connectController(const Request &request, bool automatic) {
 }
 
 void hostReset(int) {
+  AppBleLink::reset();
   publishConnectionEvent(ConnectionEvent::Disconnected);
   buttons.clear();
   link = kNoLink;
@@ -587,6 +590,7 @@ void hostSynced() {
     return;
   }
   setStatus(State::Ready, reconnectAllowed ? "Waiting for saved controller" : "Scan to pair a BLE controller");
+  AppBleLink::sync(localAddressType);
   hostSync.store(HostSync::Ready);
   scheduleReconnect();
 }
@@ -662,11 +666,15 @@ void startRadio(bool recovery) {
     return;
   }
   ble_npl_event_init(&commandEvent, runCommand, nullptr);
+  appLinkRegistered = AppBleLink::registerService();
+  AppBleLink::initEvent();
+  if (!appLinkRegistered) Serial.println("Bluetooth: app data service unavailable");
   const int taskResult = esp_nimble_enable(reinterpret_cast<void *>(hostTask));
   if (taskResult != ESP_OK) {
     ble_npl_callout_deinit(&reconnectTimer);
     ble_npl_callout_deinit(&pairTimeout);
     ble_npl_event_deinit(&commandEvent);
+    AppBleLink::deinitEvent();
     nimble_port_deinit();
     startError("Could not start Bluetooth task", taskResult);
     return;
@@ -688,6 +696,7 @@ bool stopRadio() {
     ble_npl_callout_deinit(&reconnectTimer);
     ble_npl_callout_deinit(&pairTimeout);
     ble_npl_event_deinit(&commandEvent);
+    AppBleLink::deinitEvent();
     nimble_port_deinit();
     radioRunning = false;
   }
@@ -821,6 +830,7 @@ void BluetoothControls::resume() { if (radioWanted.load()) startRadio(false); }
 
 void BluetoothControls::service() {
   serviceStartup();
+  if (radioRunning && hostSync.load() == HostSync::Ready) AppBleLink::service();
   if (!settings || !saveController.exchange(false, std::memory_order_acq_rel)) return;
   portENTER_CRITICAL(&uiLock);
   const auto peer = lastController;
@@ -840,6 +850,10 @@ BluetoothControls::Snapshot BluetoothControls::status() {
   portEXIT_CRITICAL(&uiLock);
   copy.enabled = radioWanted.load();
   return copy;
+}
+
+bool BluetoothControls::appLinkReady() {
+  return radioRunning && appLinkRegistered && hostSync.load() == HostSync::Ready;
 }
 
 ControllerInput BluetoothControls::takeInput() { return buttons.take(); }
@@ -865,6 +879,7 @@ BluetoothControls::Snapshot BluetoothControls::status() {
   unavailable.status = "BLE unavailable in this build";
   return unavailable;
 }
+bool BluetoothControls::appLinkReady() { return false; }
 ControllerInput BluetoothControls::takeInput() { return {}; }
 BluetoothControls::ConnectionNotice BluetoothControls::takeConnectionNotice() { return {}; }
 #endif

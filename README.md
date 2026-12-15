@@ -2,7 +2,7 @@
 
 DIY handheld firmware for the **ESP32-S3**. Play retro games, listen to music, browse photos, and run your own small apps from microSD.
 
-[Downloads](#downloads) · [Player guide](README-USER.md) · [Hardware and wiring](docs/HARDWARE.md) · [Build guide](BUILDING.md) · [App SDK](docs/APP_SDK.md)
+[Downloads](#downloads) · [Player guide](README-USER.md) · [Hardware and wiring](docs/HARDWARE.md) · [Build guide](BUILDING.md) · [Developer notes](#developer-notes)
 
 <img src="docs/images/prototype/front.jpg" alt="Pocket Play perfboard prototype with a color display and red buttons" width="640">
 
@@ -10,15 +10,17 @@ The prototype uses a **150 × 90 mm** perfboard. [Prototype photos and enclosure
 
 ## Downloads
 
-Open the [latest release](https://github.com/Moutazbaaj/Pocket-Play/releases/latest) for firmware, release notes, and checksums. Versioned downloads are also listed under [all releases](https://github.com/Moutazbaaj/Pocket-Play/releases).
+Open the [browser USB installer](https://moutazbaaj.github.io/Pocket-Play/) for a guided first install or recovery. Open the [latest release](https://github.com/Moutazbaaj/Pocket-Play/releases/latest) for firmware, release notes, and checksums. Versioned downloads are also listed under [all releases](https://github.com/Moutazbaaj/Pocket-Play/releases).
 
 | File | Use it for |
 | --- | --- |
 | `PocketPlay-USB-Installer.html` | Browser installation or recovery over USB. Open the standalone page in desktop Chrome or Edge, then choose the separate firmware file. |
 | `PocketPlay-v1.1.0-ESP32S3-N16R8.ino.bin` | App image for the browser USB installer, Wi-Fi update, or microSD update. |
 | `PocketPlay-v1.1.0-USB.zip` | Manual first install and recovery with esptool, including split and merged USB images. |
+| `PocketPlay-v1.1.0-SDK-Collection.zip` | Five original games and five tools ready to copy to microSD. |
 | `PocketPlay-v1.1.0-source.zip` | Matching source, SDK examples, and guides. |
 | `PocketPlay-Installer-Site.zip` | Dedicated installer site. Extract it and open `index.html`, or serve the folder over HTTPS. |
+| `BUILD-INFO.txt` | Firmware build ID, ESP32 core and settings, and source commit. |
 | `SHA256SUMS.txt` | Verify the release downloads. |
 
 ## Get started
@@ -56,11 +58,51 @@ Earlier interface previews show the three Home layouts and Display settings. [La
 
 Open **Settings → Emulation** to adjust each console separately. Game Boy Advance and Sega Genesis also have frameskip controls. **Settings → About → About Pocket Play** opens on the installed firmware version and build information. [Player guide](README-USER.md#change-the-display-and-sound) · [Genesis performance](docs/TECHNICAL_REFERENCE.md#genesis-performance-settings)
 
-## Develop an app
+## SDK games and apps
 
-The **Pocket Play SDK 2** provides a 320 × 224 canvas, indexed sprites, drawing helpers, button input, tones, and private saves. Existing SDK 1 apps still run. Write a Lua `.ppapp` package and install it from the Wi-Fi page or **Settings → About → Install Application**. Launch it from **Applications** on Home.
+The collection includes five games with 25 missions and five utility apps. Extract the ZIP, copy the `.ppapp` files from its `apps/` directory to `/apps/` on a FAT32 microSD card, then choose **Applications** on Home. Press **Select** to refresh the list and **Menu** to exit an app. [Download the SDK collection](https://github.com/Moutazbaaj/Pocket-Play/releases/download/v1.1.0/PocketPlay-v1.1.0-SDK-Collection.zip) · [Games, apps, and controls](examples/pocketplay-sdk/collection/README.md)
 
-Try [Sprite Lab](examples/pocketplay-sdk/sprite-lab.ppapp), [RGB Mixer](test-applications/rgb-mixer.ppapp), [Unit Converter](test-applications/unit-converter.ppapp), or [Block Catch](test-applications/block-catch.ppapp). The SDK guide includes the package format, API reference, and a C++ example for a game built into the firmware. [App SDK](docs/APP_SDK.md)
+## Developer notes
+
+Pocket Play SDK 2 runs Lua 5.4 packages directly from microSD. A package is a single UTF-8 `.ppapp` file with a 32 KiB limit. Existing SDK 1 packages retain their original limits and APIs. SDK 2 adds indexed sprites, lines and rectangle outlines, button release events, and up to 1 KiB of save data per app. [SDK reference](docs/APP_SDK.md)
+
+### Build your first package
+
+Save this as `hello.ppapp` with the header lines at the top.
+
+```lua
+-- PocketPlay SDK 2
+-- Title: Hello Pocket Play
+
+local count, changed = 0, true
+local bg = app.rgb(14, 24, 30)
+local fg = app.rgb(255, 255, 255)
+
+function update(dt, pressed, held, released)
+  if (pressed & app.A) ~= 0 then
+    count, changed = count + 1, true
+  end
+end
+
+function draw(full)
+  if full then
+    app.clear(bg)
+  end
+  if full or changed then
+    app.fill(16, 24, 288, 24, bg)
+    app.text(16, 24, "Press A   Count " .. count, fg, bg)
+    changed = false
+  end
+end
+```
+
+Copy it into `/apps/` or install it from the Wi-Fi Transfer page, then open **Hello Pocket Play** under **Applications**. Test input in `update`, redraw the 320 × 224 canvas when `full` is true, and refresh changed areas between those calls. Use `init()` to restore state and save after meaningful changes. The filename identifies the app and its saved record, so keep it stable between versions. [Installation, callbacks, and storage](docs/APP_SDK.md#install-and-launch)
+
+### Connect an app over Wi-Fi or Bluetooth LE
+
+App Link exchanges local messages of up to 20 bytes. On a Wi-Fi boot, use the **App Link** panel on the console’s Transfer page. On a Bluetooth boot, connect to **PP Link** with a BLE GATT client. An app opens the link with `app.net.open("wifi")` or `app.net.open("ble")` and displays the returned six-digit code. Use `app.net.receive()` in the update loop, `app.net.send()` to publish a reply, and `app.net.close()` to end the session. Check for `app.net` when targeting older SDK 2 builds. [App Link API and transport details](docs/APP_SDK.md#sdk-2-app-link)
+
+Open **Mission Timers** and press **Start** to try App Link. Send `1` through `4` to toggle a timer or `?` to read the selected timer’s state. For graphics, start with **Sprite Lab** and then browse **Signal Vault** for a raycast renderer that fits the app’s drawing budget. [Mission Timers example](examples/pocketplay-sdk/collection/apps/mission-timers.ppapp) · [Sprite Lab example](examples/pocketplay-sdk/sprite-lab.ppapp) · [Signal Vault source](examples/pocketplay-sdk/collection/games/signal-vault.ppapp)
 
 ## Build and contribute
 

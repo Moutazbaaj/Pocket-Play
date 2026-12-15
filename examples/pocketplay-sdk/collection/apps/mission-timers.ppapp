@@ -1,0 +1,111 @@
+-- PocketPlay SDK 2
+-- Title: Mission Timers
+
+local bg, panel = app.rgb(14,23,38), app.rgb(30,47,69)
+local ink, cyan, dim = app.rgb(232,244,254), app.rgb(113,205,247), app.rgb(149,172,206)
+local names = {"FOCUS", "BREAK", "TASK", "REST"}
+local preset = {25,5,10,2}
+local deadlines, paused, states = {0,0,0,0},{0,0,0,0},{"READY","READY","READY","READY"}
+local selected, dirty, beat, note = 1, true, -1, "Select saves the four presets."
+local code, linkMode
+
+local function clock(seconds)
+  local m, s = seconds // 60, seconds % 60
+  return m .. ":" .. (s < 10 and "0" or "") .. s
+end
+
+function init()
+  local data = math.tointeger(tonumber(app.load()) or 0)
+  if data and data > 0 then
+    for i = 1,4 do preset[i] = math.max(1,math.min(99,(data >> ((i-1)*7)) & 127)) end
+  end
+end
+
+local function toggle(i, now)
+  if states[i] == "RUN" then paused[i], states[i] = math.max(1,deadlines[i]-now),"PAUSED"
+  elseif states[i] == "PAUSED" then deadlines[i], states[i] = now+paused[i],"RUN"
+  else deadlines[i], states[i] = now+preset[i]*60000,"RUN" end
+end
+
+local function serviceLink(now, pressed)
+  local net = app.net
+  if pressed & app.START ~= 0 then
+    if not net then note = "App Link needs a firmware update."
+    elseif code then net.close() code = nil note = "App Link closed."
+    else
+      local _, _, wifi, ble = net.status()
+      linkMode = wifi and "wifi" or (ble and "ble" or nil)
+      code = linkMode and net.open(linkMode)
+      if code then
+        note = (wifi and "Wi-Fi " or "BLE ") .. code .. "  Send 1-4 or ?"
+        net.send("SEND 1-4 OR ?")
+      else note = "Enable Wi-Fi or Bluetooth first." end
+    end
+  end
+  if not code then return end
+  if net.status() == "closed" then code, note = nil, "App Link closed." return end
+  local message = net.receive()
+  if not message then return end
+  local i = tonumber(message)
+  if i and i == math.floor(i) and i >= 1 and i <= 4 then
+    toggle(i, now)
+    net.send(names[i] .. " " .. states[i])
+    dirty = true
+  elseif message == "?" then net.send(names[selected] .. " " .. states[selected])
+  else net.send("SEND 1-4 OR ?") end
+end
+
+function update(dt, pressed, held)
+  local now = app.ticks()
+  if pressed & app.UP ~= 0 then selected = (selected + 2) % 4 + 1 end
+  if pressed & app.DOWN ~= 0 then selected = selected % 4 + 1 end
+  local i = selected
+  local step = held & app.B ~= 0 and 5 or 1
+  local change = (pressed & app.RIGHT ~= 0 and step or 0) - (pressed & app.LEFT ~= 0 and step or 0)
+  if change ~= 0 and states[i] ~= "RUN" and states[i] ~= "PAUSED" then
+    preset[i] = math.max(1,math.min(99,preset[i] + change))
+    states[i] = "READY"
+  end
+  if pressed & app.A ~= 0 then toggle(i, now) end
+  if pressed & app.B ~= 0 and change == 0 then states[i] = "READY" end
+  if pressed & app.SELECT ~= 0 then
+    local data = 0
+    for j = 1,4 do data = data | (preset[j] << ((j-1)*7)) end
+    note = app.save(tostring(data)) and "Presets saved." or "Wait a second and try again."
+  end
+  for j = 1,4 do
+    if states[j] == "RUN" and now >= deadlines[j] then
+      states[j], note, dirty = "DONE", names[j] .. " timer completed.", true
+      app.tone(1350,215)
+    end
+  end
+  serviceLink(now, pressed)
+  if pressed ~= 0 or beat ~= now // 250 then beat, dirty = now // 250, true end
+end
+
+function draw(full)
+  if not full and not dirty then return end
+  dirty = false
+  if full then
+    app.fill(0,0,320,38,bg)
+    app.text(10,11,"MISSION TIMERS",cyan,bg,2)
+    app.text(10,183,"A start/pause   B reset   Select save",dim,bg)
+    app.text(10,195,"Left/Right preset   Start App Link",dim,bg)
+  end
+  local now = app.ticks()
+  for i = 1,4 do
+    local y, color = 38 + (i-1)*35, i == selected and panel or bg
+    local state = states[i]
+    local left = state == "RUN" and math.max(0,deadlines[i]-now) or (state == "PAUSED" and paused[i] or (state == "DONE" and 0 or preset[i]*60000))
+    app.fill(7,y,306,20,color)
+    app.fill(7,y+20,306,15,bg)
+    app.text(13,y+5,names[i],ink,color)
+    app.text(119,y+5,state,dim,color)
+    app.text(234,y+5,clock((left+999)//1000),cyan,color)
+    local length = math.min(284, (left * 284) // (preset[i] * 60000))
+    if length > 0 then app.fill(13,y+21,length,3,cyan) end
+  end
+  app.fill(0,207,320,17,panel)
+  local hint = code and ((linkMode == "wifi" and "Wi-Fi " or "BLE ") .. code .. "  Send 1-4 or ?") or note
+  app.text(10,211,hint,cyan,panel)
+end

@@ -26,6 +26,8 @@ Name this file `hello.ppapp`. The two header lines must come first. Use UTF-8 wi
 - [Unit Converter](../test-applications/unit-converter.ppapp) converts temperature, length, and weight.
 - [Block Catch](../test-applications/block-catch.ppapp) is a falling-block game with a saved high score.
 
+Try the [SDK 2 collection](../examples/pocketplay-sdk/collection/README.md) for five mission-based games and five apps, including a wireless timer controller.
+
 ## Install and launch
 
 - On the Wi-Fi Transfer page, choose a package under **Applications**. **Install application** writes it to `/apps/` on microSD. After the upload succeeds, press **B** in Transfer and launch it under **Applications** on Home.
@@ -73,6 +75,62 @@ app.blit(10, 20, 2, 2, "\1\1\0\0", palette, 0)
 ```
 
 Apps use Lua 5.4 syntax, `math`, and the base functions `assert`, `error`, `ipairs`, `next`, `pairs`, `select`, `tonumber`, `tostring`, and `type`. The runtime loads one source app into a Lua heap limited to 96 KiB of PSRAM. Apps use the APIs above for hardware and storage access. Each callback has an execution and drawing budget. An app that fails returns you to Applications. Use Serial Monitor at 115200 baud for the error message.
+
+## SDK 2 App Link
+
+`app.net` is an optional SDK 2 extension. Check for it before using it so the package can still run on older firmware. App Link uses the radio already enabled by the player. Use **Transfer** to start the Pocket Play hotspot or **Settings → Connectivity → Bluetooth** to enable Bluetooth on restart. These modes use separate boots on the reference console.
+
+| API | Behavior |
+| --- | --- |
+| `app.net.version`, `app.net.maxMessage` | Extension version `1` and a payload limit of 20 bytes. |
+| `app.net.status()` | Returns the link mode (`"closed"`, `"wifi"`, or `"ble"`), an active-peer indicator, and two booleans for Wi-Fi and BLE availability. A Wi-Fi peer means a hotspot client is present after a valid request. A BLE peer has supplied the current code on the data connection. |
+| `app.net.open(mode)` | Opens `"wifi"` or `"ble"` and returns a new six-digit code as a string. Returns `nil` if the radio is unavailable. A successful open replaces the previous link and clears both message slots. Call this after a user action and show the code on screen. |
+| `app.net.send(data)` | Publishes a binary string of 1–20 bytes. The peer can read the most recent value again until you replace it or close the link. Returns false if the link is closed. |
+| `app.net.receive()` | Takes the next unread message as a binary string, or returns `nil`. Read it from `update`. If a message is already waiting, the sender receives a busy error and can retry. |
+| `app.net.controller()` | Returns the connected BLE gamepad name or `nil`. Controller buttons continue to arrive through the existing input masks. |
+| `app.net.close()` | Ends the link, invalidates the code, and discards unread and published data. Exiting the app or entering sleep also closes it. |
+
+Use the protocol for local game commands, controller companions, or small tool readings. Validate input and keep secrets and personal data out of messages. HTTP is local to the hotspot, and BLE uses a temporary code on the application characteristic. The code controls access to the link and provides no encryption.
+
+### Wi-Fi companion
+
+Join the Pocket Play hotspot, open its Transfer page, and use the **App Link** panel to send text and read replies. To build a companion, use the same-origin HTTP API at the address shown by Transfer.
+
+1. Read the session token with `GET /session`.
+2. Set `X-Pocket-Token` to that token and `X-Pocket-Code` to the six-digit code from the app.
+3. Send one binary message with `POST /app-link`, or read the latest reply with `GET /app-link`. Each reply contains raw bytes, with an empty body until the app publishes a value.
+4. Retry later on `409` if the app has an unread message or an update owns the server. Enter the current code if the server rejects it.
+
+### Bluetooth LE companion
+
+With Bluetooth active, open the link from the app and find **PP Link** in a BLE GATT client. Connect to the service below. Write the six ASCII digits, without a line ending, to the input characteristic with a write response. Subsequent writes carry app messages. Read the output characteristic to get the latest reply. The console keeps controller pairing in its existing Bluetooth settings.
+
+| Role | UUID |
+| --- | --- |
+| Service | `967c2010-3771-4cd5-8aad-525799ae465b` |
+| Write code or message | `967c2011-3771-4cd5-8aad-525799ae465b` |
+| Read latest reply | `967c2012-3771-4cd5-8aad-525799ae465b` |
+
+### App example
+
+This SDK 2 fragment opens whichever supported radio is already active and echoes its messages. Call the two functions from your own input and update handlers. Display the returned code in `draw`.
+
+```lua
+local function openLink()
+  if not app.net then return nil end
+  local _, _, wifi, ble = app.net.status()
+  if wifi then return app.net.open("wifi") end
+  if ble then return app.net.open("ble") end
+end
+
+local function serviceLink()
+  if not app.net then return end
+  local message = app.net.receive()
+  if message then app.net.send(message) end
+end
+```
+
+[Mission Timers](../examples/pocketplay-sdk/collection/apps/mission-timers.ppapp) uses the same API for a complete remote-control example.
 
 ## Native C++ contributions
 

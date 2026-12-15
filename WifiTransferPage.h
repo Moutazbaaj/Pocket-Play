@@ -52,6 +52,17 @@ constexpr char kTransferPage[] = R"HTML(<!doctype html>
     <output id="appResult" aria-live="polite"></output>
   </section>
   <section>
+    <h2>App Link</h2>
+    <p>Open a compatible app on Pocket Play and enter its temporary code. The app defines the messages it accepts.</p>
+    <label for="linkCode">App code</label>
+    <input id="linkCode" inputmode="numeric" maxlength="6" autocomplete="off">
+    <label for="linkMessage">Message (up to 20 UTF-8 bytes)</label>
+    <input id="linkMessage" maxlength="20" autocomplete="off">
+    <button id="linkSend" type="button" disabled>Send</button>
+    <button id="linkRead" type="button" disabled>Read reply</button>
+    <output id="linkResult" aria-live="polite"></output>
+  </section>
+  <section>
     <h2>Firmware update</h2>
     <p>Choose firmware for your hardware. Install it now or save it to microSD to install later from About → Update Software.</p>
     <label for="firmware">Pocket Play firmware image (.ino.bin)</label>
@@ -73,11 +84,15 @@ const appPackage = byId('appPackage'), installApp = byId('installApp'), saveApp 
 const appProgress = byId('appProgress'), appResult = byId('appResult');
 const firmware = byId('firmware'), install = byId('install'), saveFirmware = byId('saveFirmware');
 const firmwareResult = byId('firmwareResult'), firmwareProgress = byId('firmwareProgress');
-let queue = [], token = '', busy = false, cardReady = false, otaStatus = '';
+const linkCode = byId('linkCode'), linkMessage = byId('linkMessage'), linkResult = byId('linkResult');
+const linkSend = byId('linkSend'), linkRead = byId('linkRead');
+let queue = [], token = '', busy = false, cardReady = false, otaStatus = '', linkBusy = false;
 
 function refreshButtons() {
   upload.disabled = busy || !token || !cardReady || !queue.length;
   restart.disabled = busy || !token || otaStatus !== 'staged';
+  linkRead.disabled = busy || linkBusy || !token || !/^\d{6}$/.test(linkCode.value);
+  linkSend.disabled = linkRead.disabled || !linkMessage.value;
   files.disabled = busy || !cardReady;
   appPackage.disabled = busy || !token || !cardReady;
   installApp.disabled = saveApp.disabled = appPackage.disabled || !appPackage.files.length;
@@ -214,6 +229,32 @@ restart.onclick = async () => {
   busy = false;
   refreshButtons();
 };
+
+async function appLink(send) {
+  const body = send ? new TextEncoder().encode(linkMessage.value) : undefined;
+  if (send && (!body.length || body.length > 20)) {
+    linkResult.textContent = 'Enter a message of 1 to 20 UTF-8 bytes.';
+    return;
+  }
+  linkBusy = true;
+  refreshButtons();
+  try {
+    const response = await fetch('/app-link', {
+      method: send ? 'POST' : 'GET', body,
+      headers: {'X-Pocket-Token': token, 'X-Pocket-Code': linkCode.value},
+    });
+    const message = await response.text();
+    linkResult.textContent = message || (response.ok ? 'No reply yet.' : 'App Link unavailable.');
+  } catch {
+    linkResult.textContent = 'Check the Pocket Play Wi-Fi connection.';
+  } finally {
+    linkBusy = false;
+    refreshButtons();
+  }
+}
+linkCode.oninput = linkMessage.oninput = refreshButtons;
+linkSend.onclick = () => appLink(true);
+linkRead.onclick = () => appLink(false);
 
 fetch('/session').then(response => {
   if (!response.ok) throw new Error();

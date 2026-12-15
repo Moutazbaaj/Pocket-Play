@@ -1,0 +1,112 @@
+-- PocketPlay SDK 2
+-- Title: Tempo Forge
+
+-- The audio API queues one tone at a time. Each step uses its highest active voice.
+local bg, stripe = app.rgb(18,17,36), app.rgb(40,31,63)
+local ink, pink = app.rgb(248,234,251), app.rgb(249,125,199)
+local colors = {app.rgb(151,118,243), app.rgb(97,194,247), app.rgb(243,172,102), app.rgb(122,225,173)}
+local tracks = {"PULSE","LOW","MID","HIGH"}
+local pitch = {125,261,392,523}
+local patterns = {0x1001 | (0x0202 << 16) | (0x4020 << 32), 0x1111, 0x0101, 0}
+local bank, column, voice, tempo, key = 1, 1, 1, 110, 0
+local editingBank = false
+local playing, step, elapsed, dirty, note = false, 1, 0, true, "Select saves the loaded bank."
+
+function init()
+  local record = math.tointeger(tonumber(app.load()) or 0)
+  if record and record > 0 then
+    bank = ((record >> 48) & 3) + 1
+    tempo = math.max(50, math.min(220, ((record >> 50) & 255) + 50))
+    key = math.min(11, (record >> 58) & 15)
+    patterns[bank] = record & 0xFFFFFFFFFFFF
+  end
+end
+
+local function on(track, beat)
+  return patterns[bank] & (1 << ((track - 2) * 16 + beat - 1)) ~= 0
+end
+
+local function isActive(track, beat)
+  if track == 1 then return (beat - 1) % 4 == 0 end
+  return on(track, beat)
+end
+
+local function play(beat)
+  for track = 4, 1, -1 do
+    if isActive(track, beat) then
+      app.tone(math.floor(pitch[track] * 2 ^ (key / 12)), track == 1 and 44 or 82)
+      break
+    end
+  end
+end
+
+function update(dt, pressed, held, released)
+  local horizontal = (pressed & app.RIGHT ~= 0 and 1 or 0) - (pressed & app.LEFT ~= 0 and 1 or 0)
+  local vertical = (pressed & app.DOWN ~= 0 and 1 or 0) - (pressed & app.UP ~= 0 and 1 or 0)
+  local change = (pressed & app.R ~= 0 and 5 or 0) - (pressed & app.L ~= 0 and 5 or 0)
+  if pressed & app.B ~= 0 then editingBank = false end
+  if held & app.B ~= 0 then
+    key = (key - vertical) % 12
+    change = change + 5 * horizontal
+    editingBank = editingBank or horizontal ~= 0 or vertical ~= 0
+  else
+    column = (column + horizontal - 1) % 16 + 1
+    voice = (voice + vertical - 1) % 4 + 1
+  end
+  if released & app.B ~= 0 and not editingBank then
+    bank, step, elapsed = bank % #patterns + 1, 1, 0
+  end
+  tempo = math.max(50, math.min(220, tempo + change))
+  if pressed & app.A ~= 0 then
+    if voice == 1 then note = "Pulse marks the quarter notes."
+    else
+      patterns[bank] = patterns[bank] ~ (1 << ((voice - 2) * 16 + column - 1))
+      if not playing then play(column) end
+    end
+  end
+  if pressed & app.START ~= 0 then
+    playing = not playing
+    step, elapsed = 1, 0
+    if playing then play(step) end
+  end
+  if pressed & app.SELECT ~= 0 then
+    local record = patterns[bank] | ((bank - 1) << 48) | ((tempo - 50) << 50) | (key << 58)
+    note = app.save(tostring(record)) and "Current bank saved." or "Wait a second and try again."
+  end
+  dirty = dirty or pressed ~= 0 or released & app.B ~= 0
+  if playing then
+    elapsed = elapsed + dt
+    local interval = 15000 / tempo
+    if elapsed >= interval then
+      elapsed = elapsed % interval
+      step = step % 16 + 1
+      play(step)
+      dirty = true
+    end
+  end
+end
+
+function draw(full)
+  if not full and not dirty then return end
+  dirty = false
+  if full then
+    app.text(10,11,"TEMPO FORGE",pink,bg,2)
+    app.text(10,169,"A toggle   B bank   Start play/pause",ink,bg)
+    app.text(10,185,"B+D-pad BPM/key   Select save",ink,bg)
+  end
+  app.fill(0,36,320,129,bg)
+  app.text(10,42,"BANK " .. bank .. "  " .. tempo .. " BPM  +" .. key .. " ST  " .. (playing and "PLAY" or "STOP"),ink,bg)
+  for track = 1,4 do
+    local y = 61 + (track-1)*24
+    app.text(8,y+4,tracks[track],colors[track],bg)
+    for beat = 1,16 do
+      local x = 59 + (beat-1)*16
+      local color = isActive(track,beat) and colors[track] or stripe
+      app.fill(x,y,12,17,color)
+      if beat == column and track == voice then app.rect(x-1,y-1,14,19,ink)
+      elseif playing and beat == step then app.fill(x,y+15,12,2,ink) end
+    end
+  end
+  app.fill(0,201,320,23,stripe)
+  app.text(10,208,note,pink,stripe)
+end

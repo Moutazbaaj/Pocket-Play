@@ -33,6 +33,7 @@ bool scan();
 bool pair(int device);
 bool disconnect();
 Snapshot status();
+bool appLinkReady();
 ControllerInput takeInput();
 ConnectionNotice takeConnectionNotice();
 }

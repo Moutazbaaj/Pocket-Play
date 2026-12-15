@@ -1,0 +1,179 @@
+-- PocketPlay SDK 2
+-- Title: Switchyard Dispatch
+
+local title, accent = "SWITCHYARD DISPATCH", app.rgb(247, 196, 107)
+local briefing = "Send each train to its color depot."
+local controls = "Up/Down select point   A toggle"
+local extra = "B dispatch   Right hold fast clock"
+local missions = {
+  {name="MORNING YARD", jobs=7, quota=6, interval=3150, speed=80, patience=6},
+  {name="HARBOR SPUR", jobs=9, quota=8, interval=2850, speed=78, patience=6},
+  {name="FREIGHT WINDOW", jobs=11, quota=10, interval=2400, speed=75, patience=5},
+  {name="NIGHT SHIFT", jobs=13, quota=12, interval=2170, speed=73, patience=5},
+  {name="EXPRESS NIGHT", jobs=15, quota=14, interval=1900, speed=77, patience=4},
+}
+local bg = app.rgb(13, 20, 32)
+local ink = app.rgb(229, 240, 249)
+local dim = app.rgb(153, 175, 190)
+local danger = app.rgb(244, 105, 102)
+local chapter, unlocked, phase, dirty, pending = 1, 1, "brief", true, false
+local beginMission, playFrame, drawMission
+local result
+
+local function caption(x, y, value, color, background, size)
+  app.text(x, y, value, color or ink, background or bg, size or 1)
+end
+
+local function centered(y, value, color, size)
+  caption((320 - app.textWidth(value, size or 1)) // 2, y, value, color, 0, size)
+end
+
+local function finish(won, message)
+  phase, result, dirty = won and "win" or "loss", message, true
+  if won and chapter == unlocked and unlocked < #missions then
+    unlocked = unlocked + 1
+    if not app.save(tostring(unlocked)) then pending = app.ticks() + 1100 end
+  end
+  app.tone(won and 1250 or 186, 190)
+end
+
+function init()
+  unlocked = math.max(1, math.min(#missions, math.floor(tonumber(app.load()) or 1)))
+  chapter = unlocked
+end
+
+function update(dt, pressed, held)
+  if phase == "play" then
+    if pressed & app.START ~= 0 then phase, dirty = "brief", true
+    else playFrame(dt, pressed, held) end
+  elseif phase == "brief" then
+    if pressed & app.LEFT ~= 0 and chapter > 1 then chapter, dirty = chapter - 1, true end
+    if pressed & app.RIGHT ~= 0 and chapter < unlocked then chapter, dirty = chapter + 1, true end
+    if pressed & app.A ~= 0 then
+      beginMission(missions[chapter])
+      phase, dirty = "play", true
+    end
+  elseif pressed & app.B ~= 0 then
+    phase, dirty = "brief", true
+  elseif pressed & app.A ~= 0 then
+    if phase == "win" then
+      chapter, phase, dirty = math.min(#missions, chapter + 1), "brief", true
+    else
+      beginMission(missions[chapter])
+      phase, dirty = "play", true
+    end
+  end
+  -- A slow card or a second close completion can defer the save.
+  if pending and app.ticks() >= pending then
+    if app.save(tostring(unlocked)) then pending = false
+    else pending = app.ticks() + 1100 end
+  end
+end
+
+function draw(full)
+  if not full and not dirty then return end
+  dirty = false
+  if phase == "play" then
+    drawMission(full)
+    return
+  end
+  app.clear(0)
+  app.fill(12, 16, 296, 3, accent)
+  centered(29, title, accent)
+  centered(66, "MISSION " .. chapter .. " / " .. #missions, dim)
+  centered(86, missions[chapter].name, ink)
+  if phase == "brief" then
+    centered(121, briefing, ink)
+    centered(143, controls, dim)
+    centered(167, extra, dim)
+    centered(198, "Left/Right choose   A start", accent)
+  else
+    centered(128, phase == "win" and "MISSION COMPLETE" or "MISSION FAILED", phase == "win" and accent or danger)
+    centered(159, result, ink)
+    centered(198, phase == "win" and "A continue   B missions" or "A retry   B missions", accent)
+  end
+end
+
+local colors = {app.rgb(250,161,83), app.rgb(110,232,177), app.rgb(111,173,249)}
+local labels = {"AMBER","MINT","BLUE"}
+local rail = app.rgb(102,119,138)
+local yard, selection, points, queue, trains, elapsed, issued, delivered, faults, note, clock
+
+beginMission = function(m)
+  yard, selection, points, queue, trains = m, 1, {false,false}, {}, {}
+  elapsed, issued, delivered, faults, note, clock = 0, 0, 0, 0, "Wait for an incoming train.", 0
+end
+
+playFrame = function(dt, pressed, held)
+  local step = dt * (held & app.RIGHT ~= 0 and 2 or 1)
+  elapsed = elapsed + step
+  if pressed & (app.UP | app.DOWN) ~= 0 then selection, dirty = 3 - selection, true end
+  if pressed & app.A ~= 0 then points[selection], dirty = not points[selection], true end
+  if issued < yard.jobs and elapsed >= issued * yard.interval then
+    issued = issued + 1
+    queue[#queue + 1] = {((issued * issued + issued // 3 + chapter) % 3) + 1, elapsed}
+    dirty = true
+  end
+  if queue[1] and elapsed - queue[1][2] > yard.patience * 1000 then
+    for i = 1, #queue do queue[i] = queue[i + 1] end
+    faults, note, dirty = faults + 1, "A queued train left.", true
+  end
+  if pressed & app.B ~= 0 and queue[1] then
+    if #trains == 0 or trains[#trains].x >= 65 then
+      trains[#trains + 1] = {goal=queue[1][1], x=18}
+      for i = 1, #queue do queue[i] = queue[i + 1] end
+      note, dirty = "Train dispatched.", true
+    else note, dirty = "Entry block occupied.", true end
+  end
+  for _, train in ipairs(trains) do
+    train.x = train.x + step * yard.speed / 1000
+    if train.x >= 103 and train.upper == nil then train.upper = points[1] end
+    if train.x >= 181 and not train.depot then
+      train.depot = train.upper and 1 or (points[2] and 2 or 3)
+    end
+  end
+  if trains[1] and trains[1].x >= 286 then
+    local good = trains[1].depot == trains[1].goal
+    for i = 1, #trains do trains[i] = trains[i + 1] end
+    if good then delivered, note = delivered + 1, "Delivered to the correct depot."
+    else faults, note = faults + 1, "Wrong depot." end
+    app.tone(good and 910 or 220, 100)
+    dirty = true
+  end
+  if faults > yard.jobs - yard.quota then finish(false, "Too many trains missed their depot.")
+  elseif issued == yard.jobs and #queue == 0 and #trains == 0 then finish(delivered >= yard.quota, "Dispatch window closed.")
+  else
+    clock = clock + dt
+    if clock >= 65 then dirty, clock = true, 0 end
+  end
+end
+
+local function rails()
+  app.fill(18,107,85,3,rail)
+  app.fill(102,69,3,82,rail)
+  app.fill(103,69,183,3,rail)
+  app.fill(103,148,79,3,rail)
+  app.fill(180,126,3,53,rail)
+  app.fill(181,126,105,3,rail)
+  app.fill(181,176,105,3,rail)
+end
+
+drawMission = function()
+  app.fill(0,0,320,224,bg)
+  caption(8,10,yard.name,accent)
+  caption(8,28,"OK " .. delivered .. "/" .. yard.quota .. "  MISS " .. faults .. "  JOB " .. issued .. "/" .. yard.jobs)
+  caption(8,45,"QUEUE " .. #queue .. "  NEXT " .. (queue[1] and labels[queue[1][1]] or "--"))
+  rails()
+  app.rect(95,100,17,17,selection == 1 and accent or dim)
+  app.rect(173,143,17,15,selection == 2 and accent or dim)
+  app.fill(99,points[1] and 101 or 110,9,4,accent)
+  app.fill(177,points[2] and 143 or 152,9,4,accent)
+  for i, y in ipairs({70,127,177}) do app.fill(286,y-7,24,14,colors[i]) end
+  for _, train in ipairs(trains) do
+    local y = train.upper == nil and 108 or (train.upper and 70 or 149)
+    if train.depot == 2 then y = 127 elseif train.depot == 3 then y = 177 end
+    app.fill(math.floor(train.x)-7,y-5,14,10,colors[train.goal])
+  end
+  caption(8,195,note,accent)
+  caption(8,210,"A toggle  B send   Start menu",dim)
+end

@@ -1,0 +1,249 @@
+-- PocketPlay SDK 2
+-- Title: Signal Vault
+
+-- Tile codes are wall, relay, exit, and alarm emitter. Only floor is walkable.
+local missions = {
+  {name = "FIRST CONTACT", seconds = 70, map = {
+    {1,1,1,1,1,1,1,1,1},
+    {1,0,0,0,0,0,0,2,1},
+    {1,0,1,0,1,1,1,0,1},
+    {1,0,0,0,1,0,0,0,1},
+    {1,1,2,0,1,0,1,0,1},
+    {1,0,0,0,0,0,1,0,1},
+    {1,0,3,1,1,1,1,1,1},
+    {1,1,1,1,1,1,1,1,1},
+  }},
+  {name = "COLD STORAGE", seconds = 90, map = {
+    {1,1,1,1,1,1,1,1,1,1,1},
+    {1,0,0,0,1,0,0,0,0,2,1},
+    {1,0,1,0,1,0,1,1,1,0,1},
+    {1,0,1,0,0,0,1,0,0,0,1},
+    {1,0,1,4,1,0,1,0,1,2,1},
+    {1,0,0,0,1,0,1,0,0,0,1},
+    {1,2,1,0,0,0,0,0,1,0,1},
+    {1,1,1,1,1,3,1,1,1,1,1},
+  }},
+  {name = "NIGHT ARRAY", seconds = 110, map = {
+    {1,1,1,1,1,1,1,1,1,1,1},
+    {1,0,0,0,1,0,0,0,0,2,1},
+    {1,0,1,0,0,0,1,4,1,0,1},
+    {1,0,1,1,1,1,1,0,1,0,1},
+    {1,0,0,0,0,0,0,0,1,0,1},
+    {1,2,1,0,1,1,0,2,4,0,1},
+    {1,0,0,0,1,0,0,0,0,0,1},
+    {1,1,1,1,1,1,1,3,1,1,1},
+    {1,1,1,1,1,1,1,1,1,1,1},
+  }},
+  {name = "SEALED ANNEX", seconds = 120, map = {
+    {1,1,1,1,1,1,1,1,1,1,1},
+    {1,0,0,0,1,0,0,0,0,2,1},
+    {1,0,1,0,1,0,1,1,1,0,1},
+    {1,0,0,0,0,0,0,0,4,0,1},
+    {1,1,1,0,1,1,1,0,1,0,1},
+    {1,2,0,0,1,0,0,0,1,0,1},
+    {1,0,0,4,1,0,1,2,1,0,1},
+    {1,0,1,0,0,0,0,0,0,0,1},
+    {1,0,3,1,1,1,1,1,1,1,1},
+    {1,1,1,1,1,1,1,1,1,1,1},
+  }},
+  {name = "LAST SIGNAL", seconds = 135, map = {
+    {1,1,1,1,1,1,1,1,1,1,1,1,1},
+    {1,0,0,0,0,1,0,0,0,0,0,2,1},
+    {1,0,1,1,0,1,0,1,1,1,1,0,1},
+    {1,0,0,4,0,1,0,1,0,0,0,0,1},
+    {1,1,1,0,0,1,0,1,0,1,4,0,1},
+    {1,2,0,0,0,0,0,0,0,0,1,0,1},
+    {1,0,1,1,1,0,1,1,1,0,0,0,1},
+    {1,0,1,0,0,0,0,0,2,0,1,0,1},
+    {1,0,0,0,4,1,1,1,0,0,1,0,1},
+    {1,1,1,1,1,1,1,3,0,0,1,1,1},
+    {1,1,1,1,1,1,1,1,1,1,1,1,1},
+  }},
+}
+local bg, sky, ground = app.rgb(12,18,25), app.rgb(21,34,52), app.rgb(39,32,34)
+local white, teal, amber, red = app.rgb(225,237,245), app.rgb(61,225,190), app.rgb(245,200,76), app.rgb(238,96,92)
+local walls = {app.rgb(100,120,152), app.rgb(75,91,114), app.rgb(54,68,90), app.rgb(38,51,72)}
+local mission, unlocked, phase, dirty = 1, 1, "brief", true
+local map, width, height, x, y, angle, remaining, scans, solved, total, mini, clock, status, messageTime, saveQueued
+local rayW, horizon = 12, 100
+local neighbors = {{-1,0},{1,0},{0,-1},{0,1}}
+
+local function tile(cx, cy)
+  local row = map[cy + 1]
+  return row and row[cx + 1] or 1
+end
+
+local function center(y0, message, color, scale)
+  app.text((320 - app.textWidth(message, scale)) // 2, y0, message, color, bg, scale)
+end
+
+local function enter()
+  map = missions[mission].map
+  width, height = #map[1], #map
+  x, y, angle = 1.5, 1.5, 0
+  remaining, scans, total = missions[mission].seconds * 1000, 4, 0
+  mini, clock, status, messageTime = 0, 0, "", 0
+  for _, row in ipairs(map) do
+    for _, v in ipairs(row) do if v == 2 then total = total + 1 end end
+  end
+  -- Each run owns a fresh copy of the switch state.
+  solved = {}
+  phase, dirty = "run", true
+end
+
+local function ray(dx, dy)
+  local cx, cy = math.floor(x), math.floor(y)
+  local sx, sy = dx < 0 and -1 or 1, dy < 0 and -1 or 1
+  local ddx, ddy = 1 / math.max(math.abs(dx), 0.00001), 1 / math.max(math.abs(dy), 0.00001)
+  local tx = (sx < 0 and x - cx or cx + 1 - x) * ddx
+  local ty = (sy < 0 and y - cy or cy + 1 - y) * ddy
+  for _ = 1, 28 do
+    local depth, side
+    if tx < ty then
+      cx, depth, tx, side = cx + sx, tx, tx + ddx, false
+    else
+      cy, depth, ty, side = cy + sy, ty, ty + ddy, true
+    end
+    local code = tile(cx, cy)
+    if code ~= 0 then return depth, code, cy * width + cx, side end
+  end
+  return 28, 1, -1, false
+end
+
+local function alert(text, tone)
+  status, messageTime = text, 1400
+  app.tone(tone, 110)
+end
+
+function init()
+  unlocked = math.max(1, math.min(#missions, math.floor(tonumber(app.load()) or 1)))
+  mission = unlocked
+end
+
+function update(dt, pressed, held)
+  if saveQueued and app.ticks() >= saveQueued then
+    if app.save(tostring(unlocked)) then saveQueued = false
+    else saveQueued = app.ticks() + 1100 end
+  end
+  if phase == "brief" then
+    local nextMission = mission + ((pressed & app.RIGHT ~= 0) and 1 or 0) - ((pressed & app.LEFT ~= 0) and 1 or 0)
+    if nextMission >= 1 and nextMission <= unlocked and nextMission ~= mission then mission, dirty = nextMission, true end
+    if pressed & app.A ~= 0 then enter() end
+    return
+  elseif phase ~= "run" then
+    if pressed & app.A ~= 0 then
+      if phase == "clear" then
+        mission, phase, dirty = math.min(#missions, mission + 1), "brief", true
+      else
+        enter()
+      end
+    elseif pressed & app.B ~= 0 then phase, dirty = "brief", true end
+    return
+  end
+  if pressed & app.START ~= 0 then phase, dirty = "brief", true return end
+  local turn = ((held & app.RIGHT ~= 0) and 1 or 0) - ((held & app.LEFT ~= 0) and 1 or 0)
+  local walk = ((held & app.UP ~= 0) and 1 or 0) - ((held & app.DOWN ~= 0) and 1 or 0)
+  angle = (angle + turn * dt * 0.0027) % (2 * math.pi)
+  local dx, dy = math.cos(angle), math.sin(angle)
+  local step = walk * dt * 0.0026
+  local xx, yy = x + dx * step, y + dy * step
+  local marginX, marginY = dx * walk * 0.14, dy * walk * 0.14
+  if tile(math.floor(xx + marginX), math.floor(y)) == 0 then x = xx end
+  if tile(math.floor(x), math.floor(yy + marginY)) == 0 then y = yy end
+  local depth, code, id = ray(dx, dy)
+  if pressed & app.A ~= 0 then
+    if depth < 1.35 and code == 2 and not solved[id] then
+      solved[id], solved.count = true, (solved.count or 0) + 1
+      alert("RELAY SYNCHRONIZED", 1000)
+    elseif depth < 1.35 and code == 3 then
+      if (solved.count or 0) == total then
+        phase, dirty = "clear", true
+        if mission == unlocked and unlocked < #missions then
+          unlocked = unlocked + 1
+          if not app.save(tostring(unlocked)) then saveQueued = app.ticks() + 1100 end
+        end
+        app.tone(1320, 180)
+        return
+      end
+      alert("SYNC ALL RELAYS FIRST", 250)
+    else alert("FACE A PANEL AND MOVE CLOSER", 270) end
+  end
+  if pressed & app.B ~= 0 and scans > 0 then
+    scans, mini = scans - 1, 4800
+    alert("SURVEY ACTIVE", 660)
+  end
+  local alarm = false
+  for _, offset in ipairs(neighbors) do
+    if tile(math.floor(x) + offset[1], math.floor(y) + offset[2]) == 4 then alarm = true end
+  end
+  remaining = math.max(0, remaining - dt * (alarm and 2 or 1))
+  mini, messageTime, clock = math.max(0, mini - dt), math.max(0, messageTime - dt), clock + dt
+  if remaining == 0 then
+    phase, dirty = "fail", true
+    app.tone(160, 230)
+  elseif clock >= 65 then clock, dirty = 0, true end
+end
+
+function draw(full)
+  if not full and not dirty then return end
+  dirty = false
+  if phase ~= "run" then
+    app.clear(bg)
+    center(23, "SIGNAL VAULT", teal)
+    center(65, missions[mission].name, white)
+    center(100, "MISSION " .. mission .. " / " .. #missions, amber, 1)
+    if phase == "brief" then
+      center(123, "Sync every relay. Find the exit.", white, 1)
+      center(142, "Red alarms drain your clock faster.", white, 1)
+      center(165, "D-pad move/turn | A interact | B survey", white, 1)
+      center(189, "Left/Right mission   A deploy", teal, 1)
+    else
+      center(130, phase == "clear" and "VAULT SECURED" or "SIGNAL LOST", phase == "clear" and teal or red, 1)
+      center(177, phase == "clear" and "A continue   B missions" or "A retry   B missions", white, 1)
+    end
+    return
+  end
+  if mini > 0 then
+    app.fill(0, 0, 320, 188, bg)
+    local left = (320 - width * 10) // 2
+    -- Merge contiguous wall tiles into runs to bound draw calls.
+    for j = 1, height do
+      local row = map[j]
+      local i = 1
+      while i <= width do
+        local code = row[i]
+        if code ~= 0 then
+          local first = i
+          while code == 1 and row[i + 1] == code do i = i + 1 end
+          local color = code == 3 and amber or (code == 2 and not solved[(j - 1) * width + first - 1] and teal or walls[2])
+          local shade = code == 4 and red or color
+          app.fill(left + (first - 1) * 10, 29 + j * 9, (i - first + 1) * 10, 8, shade)
+        end
+        i = i + 1
+      end
+    end
+    app.fill(left + math.floor(x) * 10 + 2, 39 + math.floor(y) * 9, 6, 6, white)
+  else
+    local dx, dy = math.cos(angle), math.sin(angle)
+    for col = 0, 26 do
+      local offset = ((col + 0.5) / 13.5 - 1) * 0.64
+      local depth, code, id, side = ray(dx - dy * offset, dy + dx * offset)
+      local size = math.max(2, math.min(170, math.floor(104 / math.max(depth, 0.1))))
+      local color = walls[math.min(4, 1 + math.floor(depth / 2) + (side and 1 or 0))]
+      if code == 2 then color = solved[id] and walls[2] or teal
+      elseif code == 3 then color = amber
+      elseif code == 4 then color = red end
+      local w = col == 26 and 8 or rayW
+      local top = horizon - size // 2
+      local bottom = top + size
+      app.fill(col * rayW, 0, w, top, sky)
+      app.fill(col * rayW, top, w, size, color)
+      app.fill(col * rayW, bottom, w, 188 - bottom, ground)
+    end
+    app.fill(155, 104, 10, 2, white)
+    app.fill(159, 100, 2, 10, white)
+  end
+  app.fill(0, 188, 320, 36, bg)
+  app.text(8, 193, "RELAYS " .. (solved.count or 0) .. "/" .. total .. "  TIME " .. ((remaining + 999) // 1000) .. "  SURVEY " .. scans, white, bg)
+  app.text(8, 209, messageTime > 0 and status or "A interact  B survey  Start missions", messageTime > 0 and teal or white, bg)
+end

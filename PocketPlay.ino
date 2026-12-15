@@ -32,6 +32,7 @@
 
 #include "AppPackage.h"
 #include "AppRuntime.h"
+#include "AppRadio.h"
 #include "BatteryGauge.h"
 #include "BluetoothControls.h"
 #include "DeviceLog.h"
@@ -6398,6 +6399,7 @@ void sleepConsole(bool resumeGameOnWake) {
   DeviceLog::stop(millis(), sdReady);
   stopBackgroundMusicPump();
   UsbControls::stop();
+  AppRadio::close();
   BluetoothControls::suspend();
   const bool restartAudio = audioReady || soundEnabled || musicOwnsAudio || (gameLoaded && gameSoundEnabled());
   resetAudioHardware();

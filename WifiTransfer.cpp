@@ -1,5 +1,6 @@
 #include "WifiTransfer.h"
 #include "AppPackage.h"
+#include "AppRadio.h"
 #include "FirmwareUpdate.h"
 #include "NotificationQueue.h"
 #include "WifiTransferPage.h"
@@ -212,6 +213,44 @@ esp_err_t session(httpd_req_t *request) {
   httpd_resp_set_hdr(request, "X-Pocket-OTA", !FirmwareUpdate::capacity() ? "unavailable"
                                         : firmwareState() == FirmwareState::Ready ? "staged" : "ready");
   return reply(request, "200 OK", sessionToken);
+}
+
+esp_err_t appLink(httpd_req_t *request) {
+  if (!authorized(request)) return reject(request, "403 Forbidden", "Open the Transfer page again.");
+  if (sessionState.load() != SessionState::Idle) {
+    return reject(request, "409 Conflict", "A transfer or update is active.");
+  }
+  char pin[AppRadio::codeLength + 1];
+  uint32_t code, generation;
+  if (httpd_req_get_hdr_value_str(request, "X-Pocket-Code", pin, sizeof(pin)) != ESP_OK ||
+      !AppRadio::parseCode(pin, strlen(pin), code) ||
+      !AppRadio::authorize(AppRadio::Mode::Wifi, code, generation)) {
+    return reject(request, "403 Forbidden", "Enter the active code shown by the app.");
+  }
+  char packet[AppRadio::maxMessage];
+  if (request->method == HTTP_POST) {
+    const size_t length = request->content_len;
+    if (!length || length > sizeof(packet)) return reject(request, "400 Bad Request", "Send 1 to 20 bytes.");
+    const uint32_t begun = millis();
+    size_t used = 0;
+    while (used < length) {
+      const int amount = httpd_req_recv(request, packet + used, length - used);
+      if (amount <= 0 || millis() - begun > 1000) return reject(request, "408 Request Timeout", "Message timed out.");
+      used += amount;
+    }
+    const auto delivery = AppRadio::inbound(generation, packet, length);
+    if (delivery == AppRadio::Delivery::Busy) return reply(request, "409 Conflict", "App busy. Try again.");
+    if (delivery != AppRadio::Delivery::Accepted) return reply(request, "410 Gone", "Link closed.");
+    lastActivity.store(millis());
+    AppRadio::setPeer(generation, true);
+    return reply(request, "200 OK", "Sent.");
+  }
+  lastActivity.store(millis());
+  AppRadio::setPeer(generation, true);
+  const size_t length = AppRadio::outbound(generation, packet);
+  httpd_resp_set_type(request, "application/octet-stream");
+  httpd_resp_set_hdr(request, "Cache-Control", "no-store");
+  return httpd_resp_send(request, packet, length);
 }
 
 int hexDigit(char digit) {
@@ -548,17 +587,6 @@ const char *WifiTransfer::begin(ResolveDestination resolve, bool cardReady) {
     stop();
     return "Not enough RAM for file transfer.";
   }
-  httpd_config_t config = HTTPD_DEFAULT_CONFIG();
-  config.stack_size = 6144;
-  config.max_open_sockets = 3;
-  config.max_req_hdr_len = 2048;
-  config.lru_purge_enable = true;
-  config.recv_wait_timeout = 1;
-  config.send_wait_timeout = 2;
-  if (httpd_start(&server, &config) != ESP_OK) {
-    stop();
-    return "Could not start file server.";
-  }
   const httpd_uri_t routes[] = {
     {.uri = "/", .method = HTTP_GET, .handler = page},
     {.uri = "/session", .method = HTTP_GET, .handler = session},
@@ -567,7 +595,21 @@ const char *WifiTransfer::begin(ResolveDestination resolve, bool cardReady) {
     {.uri = "/app-package", .method = HTTP_POST, .handler = saveAppPackage},
     {.uri = "/firmware", .method = HTTP_POST, .handler = firmware},
     {.uri = "/restart", .method = HTTP_POST, .handler = restart},
+    {.uri = "/app-link", .method = HTTP_GET, .handler = appLink},
+    {.uri = "/app-link", .method = HTTP_POST, .handler = appLink},
   };
+  httpd_config_t config = HTTPD_DEFAULT_CONFIG();
+  config.stack_size = 6144;
+  config.max_open_sockets = 3;
+  config.max_uri_handlers = sizeof(routes) / sizeof(routes[0]);
+  config.max_req_hdr_len = 2048;
+  config.lru_purge_enable = true;
+  config.recv_wait_timeout = 1;
+  config.send_wait_timeout = 2;
+  if (httpd_start(&server, &config) != ESP_OK) {
+    stop();
+    return "Could not start file server.";
+  }
   for (const auto &route : routes) {
     if (httpd_register_uri_handler(server, &route) != ESP_OK) {
       stop();
@@ -674,6 +716,7 @@ bool WifiTransfer::stopIfIdle() {
 }
 
 void WifiTransfer::stop() {
+  if (AppRadio::status().mode == AppRadio::Mode::Wifi) AppRadio::close();
   stopTrackingClients();
   sessionState.store(SessionState::Closing);
   if (server) {

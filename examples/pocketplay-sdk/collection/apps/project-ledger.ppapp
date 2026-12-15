@@ -1,0 +1,92 @@
+-- PocketPlay SDK 2
+-- Title: Project Ledger
+
+-- Amounts are recorded in whole or quarter units for fixed-point arithmetic.
+local bg = app.rgb(26,23,20)
+local ink, gold, dim = app.rgb(249,238,210), app.rgb(255,199,101), app.rgb(185,171,149)
+local buckets = {"PARTS","TOOLS","TRAVEL","OTHER"}
+local balances, history, undo = {0,0,0,0}, {}, nil
+local editCredit = false
+local selected, amount, review, dirty, note = 1, 4, false, true, "A debit. B credit."
+
+local function money(v)
+  local n = math.abs(v)
+  return (v < 0 and "-" or "") .. (n // 4) .. "." .. ({"00","25","50","75"})[n % 4 + 1]
+end
+
+function init()
+  local value = math.tointeger(tonumber(app.load()) or 0)
+  if not value or value <= 0 then return end
+  for i = 1,4 do balances[i] = ((value >> ((i-1)*14)) & 0x3FFF) - 8192 end
+end
+
+local function post(delta)
+  local existing = balances[selected]
+  local nextValue = existing + delta
+  if nextValue < -8192 or nextValue > 8191 then note = "Category balance limit exceeded." return end
+  undo = {selected, existing}
+  balances[selected] = nextValue
+  for i = math.min(#history + 1,6),2,-1 do history[i] = history[i-1] end
+  history[1] = buckets[selected] .. "   " .. (delta > 0 and "+" or "") .. money(delta)
+  note = "Recorded. Select saves."
+end
+
+function update(dt, pressed, held, released)
+  if pressed == 0 and released & app.B == 0 then return end
+  if pressed & app.START ~= 0 then review = not review end
+  if review then
+    if pressed & app.A ~= 0 and undo then
+      balances[undo[1]], undo, note = undo[2], nil, "Reversed. Select saves."
+      for i = 1,#history do history[i] = history[i+1] end
+      review = false
+    end
+    dirty = true
+    return
+  end
+  if pressed & app.UP ~= 0 then selected = (selected + 2) % 4 + 1 end
+  if pressed & app.DOWN ~= 0 then selected = selected % 4 + 1 end
+  local step = held & app.B ~= 0 and 1 or 4
+  local delta = (pressed & app.RIGHT ~= 0 and step or 0) - (pressed & app.LEFT ~= 0 and step or 0)
+  delta = delta + (pressed & app.R ~= 0 and 1 or 0) - (pressed & app.L ~= 0 and 1 or 0)
+  amount = math.max(1,math.min(4000,amount+delta))
+  if pressed & app.A ~= 0 and delta == 0 then post(-amount) end
+  if pressed & app.B ~= 0 then editCredit = false end
+  if held & app.B ~= 0 and delta ~= 0 then editCredit = true end
+  if released & app.B ~= 0 then
+    if not editCredit then post(amount) end
+    editCredit = false
+  end
+  if pressed & app.SELECT ~= 0 then
+    local value = 1 << 56
+    for i = 1,4 do value = value | ((balances[i] + 8192) << ((i-1)*14)) end
+    note = app.save(tostring(value)) and "Balances saved." or "Wait a second and retry."
+  end
+  dirty = true
+end
+
+function draw(full)
+  if not full and not dirty then return end
+  dirty = false
+  app.fill(0,0,320,224,bg)
+  app.text(10,11,"PROJECT LEDGER",gold,bg)
+  if review then
+    app.text(10,47,"RECENT ENTRIES THIS SESSION",gold,bg)
+    for i, entry in ipairs(history) do app.text(10,66+(i-1)*19,entry,ink,bg) end
+    if #history == 0 then app.text(10,70,"No entries in this session.",dim,bg) end
+    app.text(10,209,"A undo last   Start balances",ink,bg)
+    return
+  end
+  local total = 0
+  for i = 1,4 do
+    local y = 38 + (i-1)*23
+    if i == selected then app.fill(7,y,3,19,gold) end
+    app.text(12,y+5,buckets[i],ink,bg)
+    app.text(204,y+5,money(balances[i]),gold,bg)
+    total = total + balances[i]
+  end
+  app.text(10,141,"TOTAL " .. money(total) .. "  AMOUNT " .. money(amount),gold,bg)
+  app.text(10,158,"Left/Right amt  B+Left/Right fine",dim,bg)
+  app.text(10,172,"A debit   B credit",dim,bg)
+  app.text(10,186,"Select save   Start history",dim,bg)
+  app.text(10,209,note,ink,bg)
+end
